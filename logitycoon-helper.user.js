@@ -1,0 +1,1938 @@
+// ==UserScript==
+// @name         LogiTycoon Helper
+// @namespace    kike.logitycoon
+// @version      0.28
+// @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
+// @match        https://www.logitycoon.com/eu1/index.php*
+// @homepageURL  https://github.com/enriquepoler/logitycoon-helper
+// @updateURL    https://raw.githubusercontent.com/enriquepoler/logitycoon-helper/main/logitycoon-helper.user.js
+// @downloadURL  https://raw.githubusercontent.com/enriquepoler/logitycoon-helper/main/logitycoon-helper.user.js
+// @grant        GM_setClipboard
+// @grant        unsafeWindow
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // Almacenamiento propio de Tampermonkey (el localStorage de la página no es accesible desde el script)
+  const store = {
+    get: (k, d) => {
+      try { return typeof GM_getValue === 'function' ? GM_getValue('lth.' + k, d) : JSON.parse(localStorage.getItem('lth.' + k)) ?? d; } catch { return d; }
+    },
+    set: (k, v) => {
+      try { if (typeof GM_setValue === 'function') GM_setValue('lth.' + k, v); else localStorage.setItem('lth.' + k, JSON.stringify(v)); } catch { /* sin almacenamiento */ }
+    },
+  };
+
+  // ===== Catálogos de la tienda (precios del 02/12/2026) =====
+  // depDia / depPct: depreciación medida cuando hay dato; el resto, estimada.
+  const CABINAS = {
+    '29': { precio: 79250, depDia: 298, kmPorLitro: 2.33, deposito: 850, cv: 390, kmh: 90 },
+    '27': { precio: 62692, depDia: 236, kmPorLitro: 2.25, deposito: 600, cv: 360, kmh: 90 },
+    '9': { precio: 87000, depDia: 327, kmPorLitro: 2.36, deposito: 900, cv: 360, kmh: 90 },
+    '6': { precio: 56436, depDia: 212, kmPorLitro: 2.17, deposito: 700, cv: 600, kmh: 85 },
+    '23': { precio: 42688, depDia: 160, kmPorLitro: 2.0, deposito: 600, cv: 450, kmh: 83 },
+    '15': { precio: 385000, depDia: 1448, kmPorLitro: 3.52, deposito: 1150, cv: 340, kmh: 100 },
+  };
+  // pagoFijo/pagoKm: media de dos listas de viajes de España (01/12 y 02/12)
+  const REMOLQUES = {
+    'Básico': { precio: 19239, depPct: 0.0082, licencia: 0, cv: 200, pagoFijo: 1563, pagoKm: 3.28 },
+    'Contenedor': { precio: 42500, depPct: 0.0053, licencia: 390, cv: 240, pagoFijo: 1631, pagoKm: 3.55 },
+    'Volquete': { precio: 71000, depPct: 0.0045, licencia: 780, cv: 300, pagoFijo: 1682, pagoKm: 3.65 },
+    'Refrigerado': { precio: 99750, depPct: 0.0040, licencia: 1170, cv: 300, pagoFijo: 1873, pagoKm: 3.62 },
+    'Líquido': { precio: 177500, depPct: 0.0040, licencia: 1560, cv: 300, pagoFijo: 1803, pagoKm: 4.05 },
+    'Bajo': { precio: 425000, depPct: 0.0040, licencia: 2335, cv: 400, pagoFijo: 1963, pagoKm: 4.24 },
+    'Químico': { precio: 728750, depPct: 0.0040, licencia: 3110, cv: 400, pagoFijo: 2080, pagoKm: 4.66 },
+    'Radioactivo': { precio: 1375000, depPct: 0.0040, licencia: 4280, cv: 500, pagoFijo: 2398, pagoKm: 4.93 },
+    'Pesado': { precio: 2000000, depPct: 0.0040, licencia: 5445, cv: 600, pagoFijo: 2624, pagoKm: 5.30 },
+  };
+
+  // ===== Ajustes que puedes cambiar (desde «⚙ Ajustes» en el panel; no hace falta tocar el código) =====
+  const AJUSTES_DEFECTO = {
+    cabina: '29',                 // cabina estándar de la flota
+    remolque: 'Refrigerado',      // remolque estándar de la flota
+    licenciaObjetivo: 'Refrigerado',
+    premium: false,               // premium «Asignar todo»
+    premiumTiempos: false,        // premium «tiempos un 75 % más cortos»
+    modoViajes: 'meVoy',          // 'sesion' = usa tu vuelta medida · 'meVoy' = usa minutosRonda
+    minutosRonda: 0,              // lo que tardas en dar la vuelta a la flota (0 = no contar)
+    ordenViajes: 'mejorAbajo',
+    repostarBajoPct: 99,
+    fuentePorDefecto: 'c',        // c corporación · p público · t tanque
+    combustibleEurL: 0,           // lo que pagas por litro (0 = gratis de la corporación)
+    viajesPorDia: 7,              // viajes por camión al día, para estimaciones
+    kmPorDia: 2350,               // km por camión al día, para el aviso de renovación
+    edadJubilacion: 65,           // edad a la que se jubilan los empleados (aviso de jubilaciones)
+    paisesCombustible: 'España',  // países cuyo depósito de la corporación se vigila (separados por comas)
+    costeRenovarExtra: 0,         // € que vale tu tiempo por renovar cada camión
+  };
+  const CAMPOS_AJUSTES = [
+    ['cabina', 'Cabina estándar', 'select', Object.keys(CABINAS)],
+    ['remolque', 'Remolque estándar', 'select', Object.keys(REMOLQUES)],
+    ['licenciaObjetivo', 'Licencia objetivo de los camioneros', 'select', Object.keys(REMOLQUES).slice(1)],
+    ['premium', 'Tengo premium («Asignar todo»)', 'check'],
+    ['premiumTiempos', 'Tengo el premium de tiempos −75 %', 'check'],
+    ['modoViajes', 'Cómo elegir viajes: sesion (vuelta medida) o meVoy (minutos de abajo)', 'select', ['meVoy', 'sesion']],
+    ['minutosRonda', 'Minutos que tardo en dar la vuelta a la flota (0 = no contar)', 'number'],
+    ['ordenViajes', 'Orden de los viajes', 'select', ['mejorAbajo', 'mejorArriba', 'original']],
+    ['repostarBajoPct', 'Repostar camiones por debajo de (%)', 'number'],
+    ['fuentePorDefecto', 'Combustible con Espacio (c corporación, p público, t tanque)', 'select', ['c', 'p', 't']],
+    ['combustibleEurL', 'Precio que pagas por litro (€)', 'number'],
+    ['viajesPorDia', 'Viajes por camión al día (estimaciones)', 'number'],
+    ['kmPorDia', 'Km por camión al día (aviso de renovación)', 'number'],
+    ['edadJubilacion', 'Edad de jubilación de los empleados', 'number'],
+    ['paisesCombustible', 'Países a vigilar del combustible de la corporación (separados por comas)', 'text'],
+    ['costeRenovarExtra', 'Valor de tu tiempo por renovar cada camión (€)', 'number'],
+  ];
+  const AJ = { ...AJUSTES_DEFECTO, ...store.get('ajustes', {}) };
+  if (!CABINAS[AJ.cabina]) AJ.cabina = AJUSTES_DEFECTO.cabina;
+  if (!REMOLQUES[AJ.remolque]) AJ.remolque = AJUSTES_DEFECTO.remolque;
+
+  // ===== Ajustes técnicos (calibraciones medidas; normalmente no hace falta tocarlos) =====
+  const TECNICO = {
+    // Mantenimiento cabina + remolque por km según la edad: base + porAño × años de juego.
+    // Medido: ~0,47 €/km con vehículos nuevos y ~0,83 €/km a los 4 años. La edad media se guarda al abrir el garaje.
+    mantBaseKm: 0.47,
+    mantPorAnioKm: 0.09,
+    camioneroEurKm: 0.05,         // camionero de 3.890 €
+    fijoPorViaje: 60,             // almacén (2 × 5 €) + gerente (50 €)
+    // Tiempo real que el camión está ocupado (medido el 01/12/2026 con navegador montado):
+    // carga 54 s + descarga 54 s + conducción 0,8127 s/km. La facturación (unos 4 min) no bloquea el camión.
+    minutosFijos: 1.8,
+    minutosPorKm: 0.013545,
+    premiumReduceConduccion: true, // si el premium de tiempos no acorta la conducción, pon false
+    resaltarTop: 3,
+    estadosPendientes: ['Aceptado', 'Cargado', 'Llegado', 'Descargado'],
+    ordenFases: ['Descargado', 'Llegado', 'Cargado', 'Aceptado'], // al acabar un bloque: la más avanzada primero (libera camiones y remolques)
+    // Ampliar flota
+    seguroDia: 800,               // seguro Extra por camión + remolque
+    accesorios: 10000,            // navegación 6.000 + bloqueo 4.000
+    empleado: 3890,               // camionero, empleado de almacén o gerente
+    kmViajeTipico: 320,
+  };
+
+  // Todo junto: lo que leen el resto de funciones
+  const CAB = CABINAS[AJ.cabina];
+  const REM = REMOLQUES[AJ.remolque];
+  const CFG = {
+    ...TECNICO,
+    ...AJ,
+    kmPorLitro: CAB.kmPorLitro,
+    precioCabina: CAB.precio,
+    precioRemolque: REM.precio,
+    depCabinaPct: CAB.depDia / CAB.precio,
+    depRemolquePct: REM.depPct,
+    factorAcciones: AJ.premiumTiempos ? 0.25 : 1,
+    factorConduccion: AJ.premiumTiempos && TECNICO.premiumReduceConduccion ? 0.25 : 1,
+  };
+
+  // ===== Utilidades =====
+  const num = (s) => {
+    const m = String(s ?? '').replace(/\./g, '').replace(',', '.').match(/-?\d+(\.\d+)?/);
+    return m ? parseFloat(m[0]) : NaN;
+  };
+  const fmt = (n) => (isFinite(n) ? Math.round(n).toLocaleString('es-ES') : '');
+  const hoy = () => new Date().toISOString().slice(0, 10);
+  const pagina = new URLSearchParams(location.search).get('a') || 'home';
+  const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window; // la ventana real del juego
+  function panel() {
+    let p = document.getElementById('lth-panel');
+    if (p) return p;
+    p = document.createElement('div');
+    p.id = 'lth-panel';
+    p.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:99999;display:flex;flex-direction:column;gap:6px;max-width:300px;' +
+      'background:#111827;color:#e5e7eb;padding:10px 12px;border-radius:10px;font:13px/1.45 system-ui,sans-serif;' +
+      'box-shadow:0 6px 20px rgba(0,0,0,.35);border:1px solid #374151';
+    // Estilos del panel: teclas en amarillo, verde = ganar/bien, rojo = falta/aviso, gris = detalle
+    const css = document.createElement('style');
+    css.textContent = `
+      #lth-panel .lth-nota { font-size:12.5px; border-top:1px solid #374151; padding-top:6px; }
+      #lth-panel .lth-nota b { color:#fde68a; }
+      #lth-panel .lth-ok { color:#4ade80; font-weight:600; }
+      #lth-panel .lth-mal { color:#f87171; font-weight:600; }
+      #lth-panel .lth-dim { color:#9ca3af; font-size:11.5px; }
+      #lth-panel .lth-cifra { font-size:15px; font-weight:700; color:#4ade80; }
+      #lth-panel button { font:12.5px system-ui,sans-serif; }
+      #lth-panel button.lth-sec { background:#374151 !important; }`;
+    document.head.appendChild(css);
+    const cab = document.createElement('div');
+    cab.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px';
+    const t = document.createElement('b');
+    t.textContent = 'LogiTycoon Helper';
+    t.style.cursor = 'pointer';
+    t.title = 'Plegar / desplegar (tecla H)';
+    const plegar = (si) => {
+      [...p.children].slice(1).forEach((c) => { c.style.display = si ? 'none' : ''; });
+      store.set('panelPlegado', si);
+      t.textContent = si ? '▸ LogiTycoon Helper (plegado · H)' : '▾ LogiTycoon Helper';
+    };
+    let arrastrado = false;
+    t.onclick = () => { if (!arrastrado) plegar(!store.get('panelPlegado', false)); };
+    // Arrastrar el panel por la cabecera; cada navegador recuerda dónde lo dejaste (doble clic en la cabecera: vuelve a su sitio)
+    const colocar = (pos) => {
+      if (!pos) { Object.assign(p.style, { left: '', top: '', right: '16px', bottom: '16px' }); return; }
+      const x = Math.max(0, Math.min(pos.x, innerWidth - 120)), y = Math.max(0, Math.min(pos.y, innerHeight - 40));
+      Object.assign(p.style, { left: x + 'px', top: y + 'px', right: 'auto', bottom: 'auto' });
+    };
+    colocar(store.get('panelPos', null));
+    cab.style.cursor = 'move';
+    cab.title = 'Arrastra para mover el panel · doble clic: volver a la esquina';
+    cab.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || (e.target.tagName === 'SPAN' && e.target.style.cursor === 'pointer')) return; // «? Atajos», «⚙ Ajustes»
+      const r = p.getBoundingClientRect(), dx = e.clientX - r.left, dy = e.clientY - r.top, x0 = e.clientX, y0 = e.clientY;
+      arrastrado = false;
+      const mover = (ev) => {
+        if (!arrastrado && Math.abs(ev.clientX - x0) + Math.abs(ev.clientY - y0) < 5) return;
+        arrastrado = true;
+        colocar({ x: ev.clientX - dx, y: ev.clientY - dy });
+      };
+      const soltar = () => {
+        document.removeEventListener('mousemove', mover); document.removeEventListener('mouseup', soltar);
+        if (arrastrado) store.set('panelPos', { x: parseInt(p.style.left, 10), y: parseInt(p.style.top, 10) });
+        setTimeout(() => { arrastrado = false; }, 0);
+      };
+      document.addEventListener('mousemove', mover); document.addEventListener('mouseup', soltar);
+      e.preventDefault();
+    });
+    cab.addEventListener('dblclick', (e) => { if (e.target === t) return; store.set('panelPos', null); colocar(null); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key.toLowerCase() !== 'h' || e.ctrlKey || e.metaKey || e.altKey || /input|textarea|select/i.test(e.target.tagName) ||
+        e.target.isContentEditable) return;
+      plegar(!store.get('panelPlegado', false));
+    });
+    // Lo que se añada al panel después respeta el estado plegado
+    t.textContent = store.get('panelPlegado', false) ? '▸ LogiTycoon Helper (plegado · H)' : '▾ LogiTycoon Helper';
+    new MutationObserver(() => { if (store.get('panelPlegado', false)) [...p.children].slice(1).forEach((c) => { c.style.display = 'none'; }); })
+      .observe(p, { childList: true });
+    const engranaje = document.createElement('span');
+    engranaje.textContent = '⚙ Ajustes';
+    engranaje.style.cssText = 'cursor:pointer;font-size:12px;color:#93c5fd';
+    engranaje.onclick = abrirAjustes;
+    // Versión instalada (la de la cabecera @version), para comparar con la del doc en cada PC
+    const version = document.createElement('span');
+    version.textContent = 'v' + ((typeof GM_info !== 'undefined' && GM_info.script?.version) || '?');
+    version.title = 'Versión del script instalada (compárala con la del Anexo F del doc)';
+    version.style.cssText = 'font-size:11px;color:#9ca3af;font-weight:400';
+    const ayuda = document.createElement('span');
+    ayuda.textContent = '? Atajos';
+    ayuda.style.cssText = 'cursor:pointer;font-size:12px;color:#fde68a';
+    ayuda.onclick = () => chuleta();
+    const derecha = document.createElement('span');
+    derecha.style.cssText = 'display:flex;gap:10px';
+    derecha.append(version, ayuda, engranaje);
+    derecha.style.alignItems = 'center';
+    cab.append(t, derecha);
+    p.appendChild(cab);
+    document.body.appendChild(p);
+    return p;
+  }
+  // Ventana de ajustes: guarda en Tampermonkey y recarga la página
+  function abrirAjustes() {
+    if (document.getElementById('lth-ajustes')) return;
+    const fondo = document.createElement('div');
+    fondo.id = 'lth-ajustes';
+    fondo.style.cssText = 'position:fixed;inset:0;z-index:100000;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center';
+    const caja = document.createElement('div');
+    caja.style.cssText = 'background:#1f2937;color:#fff;padding:16px;border-radius:10px;font:13px sans-serif;max-height:85vh;overflow:auto;width:420px';
+    caja.innerHTML = '<b style="font-size:15px">Ajustes de LogiTycoon Helper</b><div style="color:#9ca3af;margin:4px 0 10px">Se guardan en Tampermonkey y se mantienen al actualizar el script.</div>';
+    const actual = { ...AJUSTES_DEFECTO, ...store.get('ajustes', {}) };
+    const entradas = {};
+    CAMPOS_AJUSTES.forEach(([clave, etiqueta, tipo, opciones]) => {
+      const fila = document.createElement('label');
+      fila.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:10px;margin:6px 0';
+      const txt = document.createElement('span');
+      txt.textContent = etiqueta;
+      let inp;
+      if (tipo === 'select') {
+        inp = document.createElement('select');
+        opciones.forEach((o) => { const op = document.createElement('option'); op.value = o; op.textContent = clave === 'cabina' ? `Cabina ${o}` : o; inp.appendChild(op); });
+        inp.value = actual[clave];
+      } else if (tipo === 'check') {
+        inp = document.createElement('input');
+        inp.type = 'checkbox';
+        inp.checked = !!actual[clave];
+      } else if (tipo === 'text') {
+        inp = document.createElement('input');
+        inp.type = 'text';
+        inp.value = actual[clave];
+        inp.style.width = '150px';
+      } else {
+        inp = document.createElement('input');
+        inp.type = 'number';
+        inp.step = 'any';
+        inp.value = actual[clave];
+        inp.style.width = '80px';
+      }
+      if (tipo !== 'check') inp.style.cssText += ';background:#111827;color:#fff;border:1px solid #4b5563;border-radius:4px;padding:2px 4px';
+      entradas[clave] = [inp, tipo];
+      fila.append(txt, inp);
+      caja.appendChild(fila);
+    });
+    const pie = document.createElement('div');
+    pie.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;margin-top:12px';
+    const mk = (texto, color, fn) => { const b = document.createElement('button'); b.textContent = texto; b.style.cssText = `background:${color};color:#fff;border:0;border-radius:5px;padding:6px 12px;cursor:pointer`; b.onclick = fn; return b; };
+    pie.append(
+      mk('Valores por defecto', '#6b7280', () => { store.set('ajustes', {}); location.reload(); }),
+      mk('Cancelar', '#4b5563', () => fondo.remove()),
+      mk('Guardar', '#2563eb', () => {
+        const nuevo = {};
+        Object.entries(entradas).forEach(([k, [inp, tipo]]) => {
+          nuevo[k] = tipo === 'check' ? inp.checked : tipo === 'number' ? Number(inp.value) || 0 : inp.value;
+        });
+        store.set('ajustes', nuevo);
+        location.reload();
+      }),
+    );
+    caja.appendChild(pie);
+    fondo.appendChild(caja);
+    fondo.addEventListener('click', (e) => { if (e.target === fondo) fondo.remove(); });
+    document.body.appendChild(fondo);
+  }
+
+  function boton(texto, fn) {
+    const b = document.createElement('button');
+    b.textContent = texto;
+    b.style.cssText = 'background:#3b82f6;color:#fff;border:0;border-radius:5px;padding:6px 10px;cursor:pointer;text-align:left';
+    b.onclick = () => fn(b);
+    panel().appendChild(b);
+    return b;
+  }
+  function nota(html) {
+    const d = document.createElement('div');
+    d.className = 'lth-nota';
+    d.innerHTML = html;
+    panel().appendChild(d);
+    return d;
+  }
+  function copiar(texto, nombreArchivo) {
+    if (typeof GM_setClipboard === 'function') GM_setClipboard(texto);
+    else navigator.clipboard?.writeText(texto);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(['﻿' + texto], { type: 'text/csv' }));
+    a.download = nombreArchivo;
+    a.click();
+  }
+  // Mantenimiento por km del conjunto con la edad media guardada de la flota
+  const mantKm = () => CFG.mantBaseKm + CFG.mantPorAnioKm * store.get('edadFlota', 2);
+
+  // Todas las lecturas del juego pasan por aquí, en fila y con al menos 450 ms entre una y otra,
+  // también entre pestañas (la hora de la última se guarda en Tampermonkey): así nunca salta la pantalla de espera
+  const RITMO_MS = 450;
+  let colaLecturas = Promise.resolve();
+  function cargarDoc(url) {
+    const turno = colaLecturas.then(async () => {
+      const falta = RITMO_MS - (Date.now() - store.get('ultimaLectura', 0));
+      if (falta > 0) await new Promise((ok) => setTimeout(ok, Math.min(falta, RITMO_MS)));
+      store.set('ultimaLectura', Date.now());
+      const html = await fetch(url, { credentials: 'same-origin' }).then((r) => r.text());
+      return new DOMParser().parseFromString(html, 'text/html');
+    });
+    colaLecturas = turno.catch(() => {});
+    return turno;
+  }
+
+  // ===== Cronómetro de vuelta: apunta la hora de tus clics en las fichas de carga (sin llamadas) =====
+  // Pasadas: Aceptado (asignar + cargar) · Cargado (conducir) · Llegado (descargar) · Descargado (terminar)
+  const FASES_CRONO = ['Aceptado', 'Cargado', 'Llegado', 'Descargado'];
+  const NOMBRE_FASE = { Aceptado: 'cargar', Cargado: 'conducir', Llegado: 'descargar', Descargado: 'terminar' };
+  // Duración de una pasada: del primer al último clic, más un hueco medio por el último camión
+  const durPasada = (f) => {
+    const k = Object.keys(f.ids).length;
+    return k > 1 ? (f.t1 - f.t0) * k / (k - 1) : 0;
+  };
+  function apuntarClic(fase, n) {
+    const c = store.get('crono', null);
+    if (!c || !FASES_CRONO.includes(fase)) return;
+    const ahora = Date.now();
+    const f = c.fases[fase] || (c.fases[fase] = { t0: ahora, t1: ahora, ids: {} });
+    f.t1 = ahora; f.ids[n] = 1;
+    store.set('crono', c);
+  }
+  function cronoPanel() {
+    const c = store.get('crono', null);
+    const m = store.get('cicloMedido', null);
+    if (c) {
+      const min = ((Date.now() - c.inicio) / 60000).toFixed(1).replace('.', ',');
+      nota(`⏱ <b>Midiendo vuelta</b> (${min} min) · ` + FASES_CRONO.filter((x) => c.fases[x])
+        .map((x) => `${NOMBRE_FASE[x]} ${Object.keys(c.fases[x].ids).length}`).join(' · '));
+      boton('⏹ Parar y guardar', () => {
+        const porFase = {};
+        FASES_CRONO.forEach((x) => { if (c.fases[x]) porFase[x] = durPasada(c.fases[x]) / 60000; });
+        const W = Object.values(porFase).reduce((a, b) => a + b, 0);
+        if (!porFase.Cargado || W <= 0) { alertaPanel('Falta medir al menos la pasada de conducir: sigue o descarta.'); return; }
+        store.set('cicloMedido', { W, Td: porFase.Cargado, porFase, real: (Date.now() - c.inicio) / 60000, fecha: hoy() });
+        store.set('crono', null); location.reload();
+      });
+      boton('✖ Descartar medición', () => { store.set('crono', null); location.reload(); });
+    } else {
+      if (m) {
+        const f1 = (x) => x.toFixed(1).replace('.', ',');
+        nota(`⏱ Tu vuelta (${m.fecha}): trabajo <b>${f1(m.W)} min</b> · ` +
+          FASES_CRONO.filter((x) => m.porFase[x] != null).map((x) => `${NOMBRE_FASE[x]} ${f1(m.porFase[x])}`).join(' · ') +
+          `<br>Vuelta real ${f1(m.real)} min → esperando ~${f1(Math.max(0, m.real - m.W))} min`);
+      }
+      boton(m ? '⏱ Volver a medir una vuelta' : '⏱ Medir una vuelta', () => {
+        store.set('crono', { inicio: Date.now(), fases: {} }); location.reload();
+      });
+    }
+  }
+  function alertaPanel(txt) { nota(`<span style="color:#fca5a5">${txt}</span>`); }
+  // Minutos que cuenta cada viaje para el €/min según el modo
+  function minutosCiclo(km, minutosCamion) {
+    const m = store.get('cicloMedido', null);
+    if (CFG.modoViajes === 'sesion' && m) {
+      // Tu trabajo de la vuelta + lo que esperes porque el viaje tarda más que tu pasada de conducir
+      const conduccion = km * CFG.minutosPorKm * CFG.factorConduccion;
+      return Math.max(minutosCamion, m.W + Math.max(0, conduccion - m.Td));
+    }
+    return Math.max(minutosCamion, CFG.minutosRonda || 0);
+  }
+  function selectorModo() {
+    const m = store.get('cicloMedido', null);
+    const sesion = CFG.modoViajes === 'sesion' && m;
+    nota(sesion ? `Modo <b>sesión</b>: tu vuelta ${m.W.toFixed(1).replace('.', ',')} min + espera según el viaje`
+      : `Modo <b>me voy</b>: ${CFG.minutosRonda || 0} min por vuelta` + (CFG.modoViajes === 'sesion' && !m ? ' (aún no hay vuelta medida)' : ''));
+    boton(sesion ? '⇄ Cambiar a «me voy»' : '⇄ Cambiar a «sesión»', () => {
+      store.set('ajustes', { ...store.get('ajustes', {}), modoViajes: sesion ? 'meVoy' : 'sesion' }); location.reload();
+    });
+  }
+
+  // ===== 1. Viajes: neto y €/min dentro de la celda de ganancias =====
+  const viajesVistos = [];
+
+  function mejorarViajes() {
+    document.querySelectorAll('table').forEach((tb) => {
+      if (!tb.rows.length || tb.dataset.lth) return;
+      const cab = [...tb.rows[0].cells].map((c) => c.textContent.trim());
+      const iG = cab.findIndex((h) => /Ganancias/i.test(h));
+      const iD = cab.findIndex((h) => /Distancia/i.test(h));
+      if (iG < 0 || iD < 0) return;
+      const iS = cab.findIndex((h) => /Salida/i.test(h));
+      const iDe = cab.findIndex((h) => /Destino/i.test(h));
+      const iT = cab.findIndex((h) => /Tipo/i.test(h));
+      tb.dataset.lth = '1';
+
+      const filas = [];
+      [...tb.rows].slice(1).forEach((r) => {
+        if (r.cells.length <= Math.max(iG, iD)) return;
+        const pago = num(r.cells[iG].textContent);
+        const km = num(r.cells[iD].textContent);
+        if (!isFinite(pago) || !isFinite(km)) return;
+        const costeKm = CFG.combustibleEurL / CFG.kmPorLitro + mantKm() + CFG.camioneroEurKm;
+        const neto = pago - km * costeKm - CFG.fijoPorViaje;
+        const minutos = CFG.minutosFijos * CFG.factorAcciones + km * CFG.minutosPorKm * CFG.factorConduccion;
+        // El camión no vuelve a salir hasta que pases por él: cuenta lo que tarde más, el viaje o tu vuelta
+        const porMin = neto / minutosCiclo(km, minutos);
+        const info = document.createElement('div');
+        info.style.cssText = 'font-size:11px;color:#16a34a;white-space:nowrap';
+        info.textContent = `${fmt(neto)} · ${fmt(porMin)}/min`;
+        info.title = `Neto estimado ${fmt(neto)} € · ${fmt(porMin)} €/min · camión ocupado ${minutos.toFixed(1)} min · ${(pago / km).toFixed(2)} €/km`;
+        r.cells[iG].appendChild(info);
+        const txt = (i) => (i >= 0 ? r.cells[i].textContent.trim() : '');
+        filas.push({ r, salida: txt(iS), destino: txt(iDe), tipo: txt(iT), km, pago, neto, minutos, porMin });
+      });
+
+      filas.sort((a, b) => b.porMin - a.porMin)
+        .slice(0, CFG.resaltarTop)
+        .forEach((f, i) => { f.r.style.background = ['#bbf7d0', '#dcfce7', '#f0fdf4'][i]; });
+      viajesVistos.push(...filas);
+      if (tb.querySelector('input[type=radio]')) prepararSeleccion(tb, filas);
+    });
+  }
+
+  // Selección de viaje: el mejor junto al botón, clic en toda la fila, y el viaje elegido se recuerda
+  // para aceptarlo una y otra vez con Espacio. El juego acepta en segundo plano y luego desmarca todo,
+  // así que el script vuelve a marcar el mismo viaje en la misma lista (izquierda o derecha).
+  const firma = (f) => `${f.salida}|${f.destino}|${f.tipo}|${f.km}|${f.pago}`;
+  const listas = []; // una por formulario con viajes: { form, filas: [{ radio, r, f }] }
+  let tecladoViajesListo = false;
+
+  function prepararSeleccion(tb, filas) {
+    const form = tb.closest('form');
+    if (!form) return;
+    const cuerpo = filas[0]?.r.parentElement;
+    if (cuerpo && CFG.ordenViajes !== 'original') {
+      const orden = [...filas].sort((a, b) => (CFG.ordenViajes === 'mejorAbajo' ? a.porMin - b.porMin : b.porMin - a.porMin));
+      orden.forEach((f) => cuerpo.appendChild(f.r));
+    }
+    const lista = {
+      form,
+      filas: [...tb.querySelectorAll('input[type=radio]')].map((radio) => {
+        const r = radio.closest('tr');
+        return { radio, r, f: filas.find((x) => x.r === r) };
+      }),
+    };
+    listas.push(lista);
+    setTimeout(() => atenuarViajes(), 0);
+    lista.filas.forEach(({ radio, r }) => {
+      r.style.cursor = 'pointer';
+      // El juego ya marca la opción al hacer clic en la fila; aquí solo se recuerda y se recuadra
+      r.addEventListener('click', () => setTimeout(() => { radio.checked = true; elegir(lista, radio); }, 0));
+      radio.addEventListener('change', () => elegir(lista, radio));
+    });
+    restaurarSeleccion();
+    if (!tecladoViajesListo) {
+      tecladoViajesListo = true;
+      nota('<b>Espacio</b> / <b>Intro</b>: aceptar el viaje marcado (se vuelve a marcar solo)<br><b>↑ ↓</b>: cambiar de viaje en esa lista · clic en cualquier parte de la fila');
+      document.addEventListener('keydown', teclaViajes);
+    }
+  }
+
+  function elegir(lista, radio) {
+    const x = lista.filas.find((y) => y.radio === radio);
+    store.set('viajeElegido', { form: lista.form.id, valor: radio.value, firma: x?.f ? firma(x.f) : '' });
+    pintarSeleccion();
+  }
+
+  function pintarSeleccion() {
+    const g = store.get('viajeElegido', null);
+    listas.forEach((l) => l.filas.forEach(({ radio, r }) => {
+      r.style.outline = g && l.form.id === g.form && radio.value === g.valor ? '3px solid #3b82f6' : '';
+    }));
+  }
+
+  function restaurarSeleccion() {
+    const g = store.get('viajeElegido', null);
+    if (!g) return pintarSeleccion();
+    const l = listas.find((x) => x.form.id === g.form);
+    const x = l && (l.filas.find((y) => y.radio.value === g.valor) || l.filas.find((y) => y.f && firma(y.f) === g.firma));
+    if (x) {
+      x.radio.checked = true;
+      x.r.classList.add('clicked');
+      if (x.radio.value !== g.valor) store.set('viajeElegido', { ...g, valor: x.radio.value });
+    }
+    pintarSeleccion();
+  }
+
+  function teclaViajes(e) {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+    if (/input|textarea|select/i.test(e.target.tagName) && e.target.type !== 'radio') return;
+    const g = store.get('viajeElegido', null);
+    const l = g && listas.find((x) => x.form.id === g.form);
+    if (!l) return;
+    const i = l.filas.findIndex((x) => x.radio.value === g.valor);
+    if (e.code === 'Space' || e.key === 'Enter') {
+      if (i < 0) return;
+      // ¿La ciudad de salida ya está completa? Primer Espacio avisa; otro en 5 s acepta igualmente
+      const f = l.filas[i].f;
+      if (balanceVivo && f?.salida && cupoCiudad(balanceVivo(), f.salida) <= 0 &&
+        !(avisoAceptar && avisoAceptar.firma === g.firma && Date.now() - avisoAceptar.t < 5000)) {
+        avisoAceptar = { firma: g.firma, t: Date.now() };
+        const sinCamiones = !(balanceVivo()[f.salida]?.aqui + balanceVivo()[f.salida]?.llegan);
+        const caja = document.getElementById('lth-aviso-viaje') || Object.assign(nota(''), { id: 'lth-aviso-viaje' });
+        caja.innerHTML = `<span class="lth-mal">⚠ ${sinCamiones ? `No tienes camiones en ${f.salida}` : `${f.salida} ya está completa`}</span>` +
+          '<br><b>Espacio</b> otra vez (en 5 s) para aceptarlo igualmente';
+        setTimeout(() => { if (Date.now() - avisoAceptar.t >= 5000) caja.innerHTML = ''; }, 5100);
+        return e.preventDefault();
+      }
+      l.filas[i].radio.checked = true;
+      const btn = l.form.querySelector('[type=submit]');
+      if (!btn || btn.disabled) return e.preventDefault();
+      // Tras la respuesta del juego (que desmarca todo), se vuelve a marcar el mismo viaje
+      if (W.jQuery) W.jQuery(W.document).one('ajaxComplete', () => setTimeout(restaurarSeleccion, 50));
+      setTimeout(restaurarSeleccion, 2500);
+      btn.click();
+    } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      const n = l.filas.length;
+      const j = i < 0 ? (e.key === 'ArrowUp' ? n - 1 : 0) : (i + (e.key === 'ArrowUp' ? -1 : 1) + n) % n;
+      l.filas.forEach((x) => x.r.classList.remove('clicked'));
+      l.filas[j].radio.checked = true;
+      l.filas[j].r.classList.add('clicked');
+      elegir(l, l.filas[j].radio);
+    } else return;
+    e.preventDefault();
+  }
+
+  function exportarViajes() {
+    const cab = 'fecha;salida;destino;tipo;km;pago;neto_est;minutos_camion;eur_min_est';
+    const lineas = viajesVistos.map((f) => [hoy(), f.salida, f.destino, f.tipo, f.km, f.pago,
+      Math.round(f.neto), f.minutos.toFixed(1).replace('.', ','), Math.round(f.porMin)].join(';'));
+    copiar([cab, ...lineas].join('\n'), `viajes_${hoy()}.csv`);
+  }
+
+  // Resumen por tipo de carga (útil en «Todos los viajes», donde salen los 9 tipos)
+  function resumenPorTipo() {
+    const por = {};
+    viajesVistos.forEach((f) => {
+      const t = f.tipo || '?';
+      if (!por[t] || f.porMin > por[t].porMin) por[t] = f;
+    });
+    const filas = Object.entries(por).sort((a, b) => b[1].porMin - a[1].porMin);
+    if (!filas.length) return;
+    nota('<b>Mejor viaje por tipo (€/min)</b><br>' + filas.map(([t, f]) =>
+      `${t}: ${fmt(f.porMin)} · ${f.destino} ${fmt(f.km)} km`).join('<br>'));
+  }
+
+  // ===== 2. Almacén: qué cargas esperan un clic tuyo =====
+  function leerCargas(doc) {
+    return [...doc.querySelectorAll('tr[onclick*="a=freight&n="]')].map((r) => {
+      const n = (r.getAttribute('onclick').match(/n=(\d+)/) || [])[1];
+      const txt = r.textContent.replace(/\s+/g, ' ');
+      const estado = (txt.match(/#\d+ (\S+)/) || [])[1] || '';
+      const numero = (txt.match(/#(\d+)/) || [])[1] || '';
+      // Celda 0: «Origen -> #N Estado» · celda 1: «Destino 1.379 km Tipo» o «Destino 00:18:53 Tipo»
+      const c0 = r.cells[0]?.textContent.replace(/\s+/g, ' ').trim() || '';
+      const c1 = r.cells[1]?.textContent.replace(/\s+/g, ' ').trim() || '';
+      const origen = (c0.match(/^(.+?) ->/) || [])[1] || '';
+      const destino = (c1.match(/^(.+?)(?= \d|$)/) || [])[1] || '';
+      const km = num((txt.match(/([\d.]+) km/) || [])[1]);
+      return { n, numero, estado, origen, destino, km, fila: r };
+    }).filter((c, i, a) => c.n && a.findIndex((x) => x.n === c.n) === i);
+  }
+  const esPendiente = (c) => CFG.estadosPendientes.includes(c.estado);
+  // Cargas sin camión o remolque disponible en origen: se saltan durante 5 minutos
+  // Valor: { t, falta } (o solo la hora, de versiones anteriores). Se vacía al descargar o terminar, que libera recursos.
+  const sinRecursos = () => {
+    const ahora = Date.now();
+    return Object.fromEntries(Object.entries(store.get('sinRecursos', {}))
+      .map(([k, v]) => [k, typeof v === 'number' ? { t: v, falta: '?' } : v])
+      .filter(([, v]) => ahora - v.t < 5 * 60 * 1000));
+  };
+  // Fase del bloque en el que estás trabajando (la de la última acción que hiciste en una carga)
+  const faseRonda = () => store.get('faseRonda', null);
+  // Elige la siguiente carga: misma fase del bloque si quedan; si no, la fase más avanzada con cargas
+  function elegirSiguiente(cargas, actual, fase) {
+    const saltar = sinRecursos();
+    const cand = cargas.filter((c) => esPendiente(c) && c.n !== actual && !saltar[c.n]);
+    if (fase && cand.some((c) => c.estado === fase)) return cand.find((c) => c.estado === fase);
+    for (const f of CFG.ordenFases) { const c = cand.find((x) => x.estado === f); if (c) return c; }
+    return cand[0];
+  }
+
+  function mejorarAlmacen() {
+    const cargas = leerCargas(document);
+    guardarRonda(cargas);
+    const cuenta = {};
+    cargas.forEach((c) => {
+      cuenta[c.estado] = (cuenta[c.estado] || 0) + 1;
+      if (esPendiente(c)) c.fila.style.background = c.estado === 'Llegado' ? '#fef3c7' : '#dbeafe';
+    });
+    const pendientes = cargas.filter(esPendiente);
+    nota(Object.entries(cuenta).map(([k, v]) => (esPendiente({ estado: k })
+      ? `<b>${k}: ${v}</b> <span class="lth-dim">← te esperan</span>` : `<span class="lth-dim">${k}: ${v}</span>`)).join('<br>'));
+    if (pendientes.length) {
+      const primera = elegirSiguiente(cargas, null, faseRonda()) || pendientes[0];
+      boton(`Abrir #${primera.numero} ${primera.estado} (${pendientes.length} pendientes)`, () => { location.href = `index.php?a=freight&n=${primera.n}`; });
+    }
+    // Cargas saltadas por falta de camión, remolque o empleado, y por qué
+    const saltadas = sinRecursos();
+    const ids = Object.keys(saltadas).filter((n) => cargas.some((c) => c.n === n));
+    if (ids.length) {
+      const motivos = {};
+      ids.forEach((n) => { motivos[saltadas[n].falta] = (motivos[saltadas[n].falta] || 0) + 1; });
+      const min = Math.ceil(Math.max(...ids.map((n) => 5 - (Date.now() - saltadas[n].t) / 60000)));
+      nota(`<span class="lth-mal">⏸ ${ids.length} carga(s) saltada(s)</span> · falta ` +
+        Object.entries(motivos).map(([k, v]) => `${k} ×${v}`).join(', ') + ` · vuelven en ≤${min} min`);
+      boton('Reintentar las saltadas ya', () => { store.set('sinRecursos', {}); location.reload(); });
+    }
+    netoPrevisto(cargas);
+  }
+
+  // Neto previsto de las cargas en curso (sin las que facturan o terminan: ya cobradas).
+  // El pago se lee de UNA ficha por ruta (destino + km) y se aplica a todas las cargas iguales; queda guardado.
+  async function netoPrevisto(cargas) {
+    const enCurso = cargas.map((c) => (c.destino && isFinite(c.km) ? { ...c, ruta: `${c.origen}|${c.destino}|${c.km}` } : null)).filter((c) => c && !/Factur|Termin|Finaliz|Complet|Cobr/i.test(c.estado));
+    if (!enCurso.length) return;
+    const pagos = store.get('pagosRuta', {});
+    const caja = nota('Neto previsto: calculando…');
+    const costeKm = CFG.combustibleEurL / CFG.kmPorLitro + mantKm() + CFG.camioneroEurKm;
+    const pintar = (faltan) => {
+      let bruto = 0, neto = 0, cuentan = 0;
+      enCurso.forEach((c) => {
+        const p = pagos[c.ruta];
+        if (p == null) return;
+        cuentan++; bruto += p; neto += p - c.km * costeKm - CFG.fijoPorViaje;
+      });
+      if (!faltan && cuentan) store.set('ultimoCiclo', { neto, cargas: cuentan, t: Date.now() });
+      caja.innerHTML = `Neto previsto (${cuentan} cargas en curso)<br><span class="lth-cifra">${fmt(neto)} €</span>` +
+        `<br><span class="lth-dim">bruto ${fmt(bruto)} € · gastos ${fmt(bruto - neto)} €</span>`
+        + (faltan ? `<br><span class="lth-dim">leyendo ${faltan} ruta(s)…</span>` : '');
+    };
+    const rutas = [...new Set(enCurso.map((c) => c.ruta))].filter((r) => pagos[r] == null);
+    pintar(rutas.length);
+    for (const r of rutas) {
+      const c = enCurso.find((x) => x.ruta === r);
+      try {
+        const d = await cargarDoc(`index.php?a=freight&n=${c.n}`);
+        const m = d.body.textContent.replace(/\s+/g, ' ').match(/Beneficio bruto € ?([\d.]+)/);
+        if (m) pagos[r] = num(m[1]);
+      } catch (e) { /* se reintenta en la próxima visita */ }
+      store.set('pagosRuta', pagos);
+      pintar(rutas.length - rutas.indexOf(r) - 1);
+      await new Promise((ok) => setTimeout(ok, 800));
+    }
+    // Guarda solo las rutas recientes para que no crezca sin límite
+    const claves = Object.keys(pagos);
+    if (claves.length > 200) { claves.slice(0, claves.length - 200).forEach((k) => delete pagos[k]); store.set('pagosRuta', pagos); }
+  }
+
+  // ===== 3. Carga: atajos de teclado =====
+  // 1 Empleados · 2 Camión · 3 Remolque (el orden en pantalla) · A Asignar todo (premium)
+  // D acción principal (Carga, Conducir, Descargar, Para terminar…) · N siguiente carga pendiente
+  // Espacio = el siguiente paso que falte: 1 → 2 → 3 → D → N (con premium: Asignar todo → D → N). Cada pulsación hace UNA cosa.
+  const visibles = (sel) => [...document.querySelectorAll(sel)].filter((b) => b.offsetParent && !b.disabled);
+  const botonOnclick = (re) => visibles('button[onclick]').find((b) => re.test(b.getAttribute('onclick')));
+  function botonPorTexto(re) {
+    return visibles('button, a.btn').find((b) => re.test(b.textContent.trim()));
+  }
+  function botonAccionPrincipal() {
+    return botonOnclick(/^freight(start\w+|continue)\d*\(\)/);
+  }
+  // Tarjeta (Empleados, Camión, Remolque) de un botón: sube hasta su título y sigue
+  // mientras el padre no contenga el título de otra tarjeta
+  const TITULOS = ['Detalles de la carga', 'Empleados', 'Camión', 'Remolque'];
+  function tarjetaDe(btn, titulo) {
+    let c = btn.parentElement;
+    while (c && c.parentElement && !c.textContent.includes(titulo)) c = c.parentElement;
+    const otros = TITULOS.filter((t) => t !== titulo);
+    while (c && c.parentElement && !otros.some((t) => c.parentElement.textContent.includes(t))) c = c.parentElement;
+    return c || btn;
+  }
+  const ASIGNACIONES = [
+    { tecla: '1', nombre: 'Empleados', re: /^freightautowhemployee\d*\(\)/ },
+    { tecla: '2', nombre: 'Camión', re: /^freightautotruck\d*\(\)/ },
+    { tecla: '3', nombre: 'Remolque', re: /^freightautotrailer\d*\(\)/ },
+  ];
+  const hechos = new Set(); // asignaciones pulsadas en esta página, por si la página no se refresca sola
+
+  function pendienteAsignar(a) {
+    const b = botonOnclick(a.re);
+    if (!b || hechos.has(a.tecla)) return null;
+    return /\d+\s+Disponible/.test(tarjetaDe(b, a.nombre).textContent) ? b : null;
+  }
+  function refrescarTrasAjax() {
+    // Cuando el juego termina la petición, recarga la página para ver el estado nuevo
+    if (W.jQuery) W.jQuery(W.document).one('ajaxComplete', () => setTimeout(() => location.reload(), 400));
+  }
+  // La lista del almacén se guarda al leerla (o al pasar por el Almacén) y se va tachando lo que haces:
+  // pasar a la siguiente carga es instantáneo. Se relee si tiene más de 3 min o si ya no queda nada en ella.
+  const sinFila = (cs) => cs.map(({ fila, ...c }) => c);
+  function guardarRonda(cargas) { store.set('ronda', { t: Date.now(), cargas: sinFila(cargas) }); }
+  function tacharEnRonda(n) {
+    const r = store.get('ronda', null);
+    if (!r) return;
+    r.cargas.forEach((c) => { if (c.n === n && !c.estado.endsWith('✓')) c.estado += '✓'; });
+    store.set('ronda', r);
+  }
+  async function siguientePendiente(actual, fase) {
+    const r = store.get('ronda', null);
+    if (r && Date.now() - r.t < 3 * 60 * 1000) {
+      const s = elegirSiguiente(r.cargas, actual, fase);
+      if (s) return s;
+    }
+    const cargas = leerCargas(await cargarDoc('index.php?a=warehouse'));
+    guardarRonda(cargas);
+    return elegirSiguiente(cargas, actual, fase);
+  }
+
+  function mejorarCarga() {
+    const actual = new URLSearchParams(location.search).get('n');
+    const fase = (document.body.textContent.replace(/\s+/g, ' ').match(/Carga #\d+ (\S+)/) || [])[1] || '';
+    // Cronómetro: cualquier clic (o tecla) sobre un botón de acción de la carga
+    document.addEventListener('click', (e) => {
+      const b = e.target.closest && e.target.closest('button[onclick^="freight"]');
+      if (b) { apuntarClic(fase, actual); alActuar(); }
+    }, true);
+    const accion = botonAccionPrincipal();
+    // Si esta página ya no está en una fase pendiente (p. ej. «Descargando»), sigue el bloque en el que estabas
+    const faseBusca = esPendiente({ estado: fase }) ? fase : faseRonda();
+    // ¿Falta camión, remolque o empleado en origen? Entonces esta carga se salta y no bloquea la ronda
+    const faltaRecurso = fase === 'Aceptado' ? ASIGNACIONES.filter((a) => {
+      const b = botonOnclick(a.re);
+      return b && /(^|\D)0\s+Disponible/.test(tarjetaDe(b, a.nombre).textContent);
+    }).map((a) => a.nombre) : [];
+    const bloqueada = faltaRecurso.length > 0;
+    if (bloqueada) {
+      store.set('sinRecursos', { ...sinRecursos(), [actual]: { t: Date.now(), falta: faltaRecurso.join(' + ') } });
+      nota(`<span class="lth-mal">⚠ No hay ${faltaRecurso.join(' ni ').toLowerCase()} libre aquí</span>: se salta 5 min (o hasta que descargues o termines otra). <b>Espacio</b>/<b>N</b> pasa a la siguiente`);
+    }
+    // Recuerda la fase del bloque al actuar; descargar o terminar libera recursos: las saltadas vuelven a la cola
+    const alActuar = () => {
+      tacharEnRonda(actual);
+      if (esPendiente({ estado: fase })) store.set('faseRonda', fase);
+      if (fase === 'Llegado' || fase === 'Descargado') store.set('sinRecursos', {});
+    };
+    // Combustible: lo que lleva el camión asignado frente a lo que gasta el viaje (antes de mandarlo a conducir)
+    const textoPag = document.body.textContent.replace(/\s+/g, ' ');
+    const deposito = textoPag.match(/Combustible: ([\d.]+) ?\/ ?([\d.]+) L/);
+    const gasto = num((textoPag.match(/Combustible € ?[\d.,]+ ([\d.]+) L/) || [])[1]);
+    const llevaL = deposito ? num(deposito[1]) : NaN;
+    const sinCombustible = (fase === 'Aceptado' || fase === 'Cargado') && isFinite(llevaL) && isFinite(gasto) && llevaL < gasto;
+    let avisadoCombustible = false;
+    if (isFinite(llevaL) && isFinite(gasto) && (fase === 'Aceptado' || fase === 'Cargado')) {
+      nota(sinCombustible
+        ? `<span class="lth-mal">⛽ No llega: lleva ${fmt(llevaL)} L y el viaje gasta ${fmt(gasto)} L</span><br>Reposta antes de conducir (Espacio otra vez = conducir igualmente)`
+        : `<span class="lth-dim">⛽ ${fmt(llevaL)}/${fmt(num(deposito[2]))} L · el viaje gasta ${fmt(gasto)} L</span> <span class="lth-ok">✓</span>`);
+    }
+    apuntarNeumaticos(textoPag);
+    const neum = num((textoPag.match(/Neumáticos: (\d+) ?%/) || [])[1]);
+    if (isFinite(neum) && neum < 20) nota(`<span class="lth-mal">🛞 Neumáticos al ${neum} %</span>: cámbialos pronto`);
+    const faltan = ASIGNACIONES.filter((a) => pendienteAsignar(a)).map((a) => `${a.tecla} ${a.nombre}`);
+    nota(
+      '<b>1</b> Empleados · <b>2</b> Camión · <b>3</b> Remolque' + (CFG.premium ? ' · <b>A</b> todo' : '') +
+      '<br><b>D</b> ' + (accion ? `«${accion.textContent.trim()}»` : 'acción') + ' · <b>N</b> siguiente carga' +
+      '<br><b>Espacio</b>: siguiente paso' + (faltan.length ? ` (falta: ${faltan.join(', ')})` : '')
+    );
+    const sig = boton('Siguiente pendiente →', async (b) => {
+      b.textContent = 'Buscando…';
+      const s = await siguientePendiente(actual, faseBusca);
+      if (s) location.href = `index.php?a=freight&n=${s.n}`;
+      else b.textContent = 'No quedan pendientes ✓';
+    });
+    siguientePendiente(actual, faseBusca).then((s) => { sig.textContent = s ? `Siguiente: #${s.numero} ${s.estado} →` : 'No quedan pendientes ✓'; });
+
+    const asignar = (a) => {
+      const b = botonOnclick(a.re);
+      if (!b) return false;
+      hechos.add(a.tecla);
+      alActuar();
+      refrescarTrasAjax();
+      b.click();
+      return true;
+    };
+    const accionPrincipal = () => {
+      const b = botonAccionPrincipal();
+      if (!b) return false;
+      alActuar();
+      refrescarTrasAjax();
+      b.click();
+      return true;
+    };
+
+    document.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
+      const k = e.key.toLowerCase();
+      const a = ASIGNACIONES.find((x) => x.tecla === k);
+      if (a) asignar(a);
+      else if (k === 'a' && CFG.premium) { refrescarTrasAjax(); botonPorTexto(/^Asignar todo$/)?.click(); }
+      else if (k === 'd') accionPrincipal();
+      else if (k === 'n') sig.click();
+      else if (e.code === 'Space') {
+        if (bloqueada) { sig.click(); e.preventDefault(); return; }
+        const falta = ASIGNACIONES.find((x) => pendienteAsignar(x));
+        const todo = CFG.premium && botonPorTexto(/^Asignar todo$/);
+        if (falta && todo) { alActuar(); refrescarTrasAjax(); todo.click(); } // con premium, una pulsación asigna todo
+        else if (falta) asignar(falta);
+        else if (sinCombustible && fase === 'Cargado' && !avisadoCombustible) { avisadoCombustible = true; } // primera pulsación: solo avisa
+        else if (!accionPrincipal()) sig.click();
+      } else return;
+      e.preventDefault();
+    });
+  }
+
+  // ===== 3b. Estación de servicio: repostar de uno en uno con el teclado =====
+  // C corporación · P público · T tanque propio: reposta el camión marcado (el siguiente por debajo del umbral)
+  // Espacio = la fuente por defecto · S saltar este camión · N página siguiente. Cada pulsación reposta UN camión.
+  const FUENTES = { c: { fn: 'refuelc', nombre: 'Corporación' }, p: { fn: 'refuel', nombre: 'Público' }, t: { fn: 'refuelft', nombre: 'Tanque' } };
+
+  function mejorarEstacion() {
+    // Se relee la tabla cada vez: el juego la vuelve a dibujar tras cada repostaje
+    const leerFilas = () => [...document.querySelectorAll('button[onclick^="refuelc("]')].map((b) => {
+      let f = b;
+      while (f.parentElement && f.parentElement.querySelectorAll('button[onclick^="refuelc("]').length === 1) f = f.parentElement;
+      const txt = f.textContent.replace(/\s+/g, ' ').trim();
+      // La barra se dibuja con «new ProgressBar('fuel1', 0, capacidad, litros)»
+      const m = txt.match(/ProgressBar\('[^']*',\s*0,\s*([\d.]+),\s*([\d.]+)\)/);
+      const capacidad = m ? parseFloat(m[1]) : NaN;
+      const litros = m ? parseFloat(m[2]) : NaN;
+      const id = (b.getAttribute('onclick').match(/\((\d+)\)/) || [])[1];
+      return { f, id, nombre: (txt.match(/^(Camión [\d.]+)/) || [])[1] || id, pct: (100 * litros) / capacidad, litros, capacidad };
+    });
+    // Camiones pedidos en los últimos 5 minutos (el repostaje tarda ~1 min)
+    const ahora = Date.now();
+    const pedidos = Object.fromEntries(Object.entries(store.get('repostados', {})).filter(([, t]) => ahora - t < 5 * 60 * 1000));
+    const saltados = new Set();
+    const porRepostar = (filas) => filas.filter((x) => x.pct < CFG.repostarBajoPct && !pedidos[x.id] && !saltados.has(x.id));
+    const info = nota('');
+    let pintando = false;
+    function pintar(desplazar) {
+      pintando = true;
+      const filas = leerFilas();
+      filas.forEach((x) => {
+        x.f.style.outline = '';
+        x.f.style.background = pedidos[x.id] ? '#e5e7eb' : x.pct < CFG.repostarBajoPct ? '#fef3c7' : '';
+      });
+      const sig = porRepostar(filas)[0];
+      if (sig) {
+        sig.f.style.outline = '3px solid #3b82f6';
+        if (desplazar) sig.f.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }
+      info.innerHTML = `<b>C</b> corporación · <b>P</b> público · <b>T</b> tanque<br><b>Espacio</b>: ${FUENTES[CFG.fuentePorDefecto].nombre} · <b>S</b> saltar · <b>N</b> página siguiente<br>` +
+        `Por repostar en esta página (&lt; ${CFG.repostarBajoPct} %): <b>${porRepostar(filas).length}</b>` +
+        (sig ? `<br>Siguiente: ${sig.nombre} (${Math.round(sig.pct)} %)`
+          : `<br>Página lista ✓ (ninguno por debajo del ${CFG.repostarBajoPct} %)${filas.some((x) => isNaN(x.pct)) ? '<br>⚠ No pude leer el depósito de algún camión' : ''}`);
+      setTimeout(() => { pintando = false; }, 0);
+    }
+    function repostar(clave) {
+      const sig = porRepostar(leerFilas())[0];
+      const btn = sig && FUENTES[clave] && sig.f.querySelector(`button[onclick^="${FUENTES[clave].fn}("]`);
+      if (!btn || btn.disabled) return false;
+      btn.click();
+      pedidos[sig.id] = Date.now();
+      store.set('repostados', pedidos);
+      pintar(true);
+      return true;
+    }
+    function paginaSiguiente() {
+      const a = [...document.querySelectorAll('.pagination a')].find((x) => x.textContent.trim() === '»');
+      if (a) location.href = a.getAttribute('href');
+    }
+    pintar(true);
+    // Cuando el juego redibuja la tabla, se vuelven a poner los colores
+    let espera;
+    new MutationObserver(() => {
+      if (pintando) return;
+      clearTimeout(espera);
+      espera = setTimeout(() => pintar(false), 150);
+    }).observe(document.body, { childList: true, subtree: true });
+    document.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
+      const k = e.key.toLowerCase();
+      if (k in FUENTES) repostar(k);
+      else if (e.code === 'Space') { if (!repostar(CFG.fuentePorDefecto)) paginaSiguiente(); }
+      else if (k === 's') { const sig = porRepostar(leerFilas())[0]; if (sig) { saltados.add(sig.id); pintar(true); } }
+      else if (k === 'n') paginaSiguiente();
+      else return;
+      e.preventDefault();
+    });
+  }
+
+  // ===== 3c. Concesionario: comprar en serie sin volver a la primera pestaña =====
+  // Recuerda la pestaña y el modelo que compraste; tras la recarga los vuelve a abrir y marcar.
+  // Espacio = comprar otra unidad del modelo marcado (UNA por pulsación). Clic en «Comprar» de otro modelo lo cambia.
+  async function contarGaraje() {
+    let camiones = 0, remolques = 0;
+    for (const [param, prefijo] of [['ptrucks', 'Camión'], ['ptrailers', 'Remolque']]) {
+      const vistos = new Set();
+      for (let p = 1; p <= 50; p++) {
+        const doc = await cargarDoc(`index.php?a=garage&${param}=${p}`);
+        const antes = vistos.size;
+        leerTarjetas(doc, prefijo).forEach((v) => vistos.add(v.nombre));
+        if (vistos.size === antes) break;
+      }
+      if (prefijo === 'Camión') camiones = vistos.size; else remolques = vistos.size;
+    }
+    return { camiones, remolques };
+  }
+
+  function mejorarTienda(campo, clave, etiqueta) {
+    const botones = [...document.querySelectorAll(`button[name="${campo}"]`)];
+    if (!botones.length) return;
+    const g = store.get(clave, null);
+    // Reabre la pestaña donde estaba el modelo (en camiones hay varias pestañas)
+    const pestana = (b) => { let p = b; while (p && !/tab-pane/.test(p.className || '')) p = p.parentElement; return p; };
+    const marcado = g && botones.find((b) => b.value === g.modelo);
+    if (marcado) {
+      const p = pestana(marcado);
+      if (p?.id) document.querySelector(`a[href="#${p.id}"]`)?.click();
+      let tarjeta = marcado;
+      for (let i = 0; i < 5 && tarjeta.parentElement; i++) tarjeta = tarjeta.parentElement;
+      tarjeta.style.outline = '3px solid #3b82f6';
+      setTimeout(() => marcado.scrollIntoView({ block: 'center', behavior: 'smooth' }), 300);
+    }
+    // Al pulsar «Comprar» en cualquier modelo, se recuerda ese modelo y se cuenta la compra
+    botones.forEach((b) => b.addEventListener('click', () => {
+      const prev = store.get(clave, null);
+      const mismo = prev && prev.modelo === b.value;
+      store.set(clave, { modelo: b.value, compradas: (mismo ? prev.compradas : 0) + 1 });
+      // La flota ha cambiado: la lista de vehículos y el balance por ciudad se vuelven a leer la próxima vez
+      store.set('ids.truck', null); store.set('ids.trailer', null); store.set('flota.cache', null);
+    }));
+    const info = nota(`<b>Espacio</b>: comprar otr${etiqueta === 'cabina' ? 'a' : 'o'} ${etiqueta} del modelo marcado` +
+      (g ? `<br>Modelo ${g.modelo} · comprad${etiqueta === 'cabina' ? 'as' : 'os'} seguid${etiqueta === 'cabina' ? 'as' : 'os'}: <b>${g.compradas}</b>` : '<br>Pulsa «Comprar» en el modelo que quieras la primera vez'));
+    boton('Contar lo que hay en el garaje', async (bt) => {
+      bt.textContent = 'Contando…';
+      const { camiones, remolques } = await contarGaraje();
+      bt.textContent = `En el garaje: ${camiones} camiones · ${remolques} remolques`;
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
+      if (e.code !== 'Space') return;
+      e.preventDefault();
+      const b = g && botones.find((x) => x.value === g.modelo);
+      if (b && !b.disabled) b.click();
+    });
+  }
+
+  // ===== 3d. Ficha de camión / remolque: montar accesorios y vender, de uno en uno =====
+  // Camión: Espacio = montar navegación → montar bloqueo → ir al siguiente camión al que le falte algo.
+  //         N = siguiente camión (al que le falte algo) · V dos veces = vender a concesionario y pasar al siguiente.
+  // Remolque: N = siguiente remolque · V dos veces = vender y pasar al siguiente.
+  async function idsGaraje(tipo) {
+    const clave = 'ids.' + tipo;
+    const c = store.get(clave, null);
+    if (c && Date.now() - c.t < 10 * 60 * 1000) return c.ids;
+    const param = tipo === 'truck' ? 'ptrucks' : 'ptrailers';
+    const ids = [];
+    for (let p = 1; p <= 50; p++) {
+      const doc = await cargarDoc(`index.php?a=garage&${param}=${p}`);
+      const nuevos = [...doc.querySelectorAll(`[onclick*="garage_${tipo}&t="]`)]
+        .map((b) => (b.getAttribute('onclick').match(/&t=(\d+)/) || [])[1]).filter((x) => x && !ids.includes(x));
+      if (!nuevos.length) break;
+      ids.push(...nuevos);
+    }
+    store.set(clave, { t: Date.now(), ids });
+    return ids;
+  }
+  // Se lee lo que pone la ficha («Unidad de navegación: Montado»), no el botón: sin existencias no hay botón de montar
+  const faltaAccesorio = (doc) => {
+    const t = doc.body.textContent.replace(/\s+/g, ' ');
+    // Montado si la ficha lo dice o si el botón ya es «Desmontar» (xxxinstall(0)), por si el juego solo redibuja el botón
+    const desmontar = (id) => /\(0\)/.test(doc.getElementById(id)?.getAttribute('onclick') || '');
+    return {
+      nav: !/Unidad de navegación: Montado/.test(t) && !desmontar('navinstall'),
+      lock: !/Bloqueo del tanque de combustible: Montado/.test(t) && !desmontar('ftlockinstall'),
+    };
+  };
+  // Botón para montar lo que falta, si se puede (hace falta tenerlo en existencias)
+  const botonMontar = (id) => {
+    const b = document.getElementById(id);
+    return b && !b.disabled && /\(1\)/.test(b.getAttribute('onclick') || '') ? b : null;
+  };
+
+  // Siguiente camión al que le falte algo, SIN abrir fichas por detrás (el juego frena si hay muchas llamadas):
+  // se recuerda qué camiones están completos al pasar por ellos y se salta a esos.
+  const completos = () => store.get('accesoriosCompletos', {});
+  function marcarCompleto(id, ok) {
+    const c = completos();
+    if (ok) c[id] = 1; else delete c[id];
+    store.set('accesoriosCompletos', c);
+  }
+  async function siguienteConFalta(actual) {
+    const ids = await idsGaraje('truck');
+    const c = completos();
+    const i = ids.indexOf(actual);
+    const orden = [...ids.slice(i + 1), ...ids.slice(0, Math.max(i, 0))];
+    return orden.find((id) => !c[id]) || null;
+  }
+  function siguienteEnLista(ids, actual) {
+    const i = ids.indexOf(actual);
+    return i >= 0 && i + 1 < ids.length ? ids[i + 1] : null;
+  }
+
+  function mejorarFicha(tipo) {
+    const actual = new URLSearchParams(location.search).get('t');
+    const esCamion = tipo === 'truck';
+    const falta = esCamion ? faltaAccesorio(document) : { nav: false, lock: false };
+    if (esCamion) marcarCompleto(actual, !falta.nav && !falta.lock);
+    const temporada = store.get('temporada', '');
+    const neum = (document.body.innerText.match(/Neumáticos:\s*\n?\s*([^\n]+)/) || [])[1] || '';
+    const avisoNeum = esCamion && ((temporada === 'Invierno' && !/invierno/i.test(neum)) || (temporada === 'Verano' && !/verano/i.test(neum)));
+    const info = nota(
+      (esCamion
+        ? `Navegación: ${falta.nav ? '✗' : '✓'} · Bloqueo: ${falta.lock ? '✗' : '✓'}` +
+          (neum ? `<br>Neumáticos: ${neum}${temporada ? ` (estación: ${temporada})` : ''}${avisoNeum ? ' <b style="color:#f87171">⚠ cambiar</b>' : ''}` : '') +
+          '<br><b>Espacio</b>: montar lo que falte y luego ir al siguiente · <b>N</b> siguiente'
+        : '<b>N</b> siguiente remolque') +
+      '<br><b>V</b> dos veces: vender a concesionario y pasar al siguiente');
+    const estado = nota('');
+
+    // Tras vender, la página se recarga en otro sitio: si hay un «siguiente» pendiente, se abre
+    async function irSiguiente() {
+      if (esCamion) {
+        const s = await siguienteConFalta(actual);
+        if (s) location.href = `index.php?a=garage_truck&t=${s}`;
+        else estado.textContent = 'Todos los camiones tienen los accesorios ✓';
+      } else {
+        const s = siguienteEnLista(await idsGaraje('trailer'), actual);
+        if (s) location.href = `index.php?a=garage_trailer&t=${s}`;
+        else estado.textContent = 'No hay más remolques';
+      }
+    }
+    let ultimaV = 0;
+    document.addEventListener('keydown', async (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
+      const k = e.key.toLowerCase();
+      if (e.code === 'Space' && esCamion) {
+        e.preventDefault();
+        // Se relee en cada pulsación: el juego actualiza el botón sin recargar la página
+        const f = faltaAccesorio(document);
+        const b = (f.nav && botonMontar('navinstall')) || (f.lock && botonMontar('ftlockinstall')) || null;
+        if ((f.nav || f.lock) && !b && !estado.dataset.sinStock) {
+          // Falta algo pero no hay con qué montarlo: se avisa una vez y la siguiente pulsación pasa al siguiente
+          estado.dataset.sinStock = '1';
+          estado.innerHTML = `<span class="lth-mal">Sin existencias de ${[f.nav && 'navegación', f.lock && 'bloqueo'].filter(Boolean).join(' ni ')}</span>: cómpralo en la Tienda. Este camión sigue en la lista de pendientes. <b>Espacio</b> pasa al siguiente`;
+          return;
+        }
+        if (b) {
+          b.click();
+          if (W.jQuery) W.jQuery(W.document).one('ajaxComplete', () => setTimeout(() => {
+            const g = faltaAccesorio(document);
+            marcarCompleto(actual, !g.nav && !g.lock);
+            info.innerHTML = info.innerHTML.replace(/Navegación: [✓✗] · Bloqueo: [✓✗]/, `Navegación: ${g.nav ? '✗' : '✓'} · Bloqueo: ${g.lock ? '✗' : '✓'}`);
+          }, 100));
+        } else irSiguiente();
+      } else if (k === 'n') {
+        e.preventDefault();
+        irSiguiente();
+      } else if (k === 'v') {
+        e.preventDefault();
+        if (Date.now() - ultimaV > 1500) { ultimaV = Date.now(); estado.innerHTML = '<b style="color:#f87171">Pulsa V otra vez para vender</b>'; return; }
+        const ids = await idsGaraje(tipo);
+        store.set('tras.venta', { t: Date.now(), tipo, siguiente: siguienteEnLista(ids, actual) });
+        store.set('ids.' + tipo, { t: Date.now(), ids: ids.filter((x) => x !== actual) });
+        store.set('flota.cache', null);
+        document.querySelector(`[name="submit-sell${tipo}"]`)?.click();
+      } else return;
+    });
+  }
+
+  // Después de vender: si el juego nos deja en otra página, se abre el siguiente vehículo de la lista
+  function continuarTrasVenta() {
+    const v = store.get('tras.venta', null);
+    if (!v || Date.now() - v.t > 15000) return false;
+    store.set('tras.venta', null);
+    if (v.siguiente && !(pagina === `garage_${v.tipo}` && new URLSearchParams(location.search).get('t') === v.siguiente)) {
+      location.href = `index.php?a=garage_${v.tipo}&t=${v.siguiente}`;
+      return true;
+    }
+    return false;
+  }
+
+  // ===== 3f. Licencias de camioneros: ir de uno en uno sin volver a la lista =====
+  // Lee la lista de empleados (2 páginas, guardada 10 min) y salta solo a los que no llegan a licenciaObjetivo.
+  // En la página de licencias: Espacio = sacar la siguiente licencia; si ya llega al objetivo, pasa al siguiente camionero.
+  const ESCALERA = [/b[aá]sic|defecto/i, /contenedor/i, /volquete/i, /refrigerad/i, /l[ií]quido/i, /\bbajo/i, /qu[ií]mico/i, /radi(o)?activo/i, /pesado/i];
+  const nivelLic = (txt) => { const i = ESCALERA.findIndex((re) => re.test(txt || '')); return i < 0 ? 0 : i; };
+  async function camionerosSinLicencia() {
+    const c = store.get('licencias.cola', null);
+    if (c && Date.now() - c.t < 10 * 60 * 1000) return c.ids;
+    const ids = [];
+    const objetivo = nivelLic(CFG.licenciaObjetivo);
+    for (let p = 1; p <= 10; p++) {
+      const doc = await cargarDoc(`index.php?a=employees&ptruckers=${p}`);
+      const filas = [...doc.querySelectorAll('tr[onclick*="employees_select&e="]')].filter((r) => /Camionero \d/.test(r.textContent));
+      const nuevos = filas.map((r) => ({ id: (r.getAttribute('onclick').match(/e=(\d+)/) || [])[1], lic: (r.textContent.replace(/\s+/g, ' ').match(/\d+% (\S+)/) || [])[1] }))
+        .filter((x) => x.id && !ids.some((y) => y.id === x.id));
+      if (!nuevos.length) break;
+      ids.push(...nuevos);
+    }
+    const cola = ids.filter((x) => nivelLic(x.lic) < objetivo).map((x) => x.id);
+    store.set('licencias.cola', { t: Date.now(), ids: cola });
+    return cola;
+  }
+  function quitarDeCola(id) {
+    const c = store.get('licencias.cola', null);
+    if (c) store.set('licencias.cola', { ...c, ids: c.ids.filter((x) => x !== id) });
+  }
+  async function irSiguienteCamionero(actual, aviso) {
+    const cola = (await camionerosSinLicencia()).filter((x) => x !== actual);
+    if (cola.length) location.href = `index.php?a=employees_upgrade&e=${cola[0]}`;
+    else if (aviso) aviso.textContent = `Todos los camioneros tienen la licencia de ${CFG.licenciaObjetivo} ✓`;
+  }
+
+  function mejorarLicencias() {
+    const actual = new URLSearchParams(location.search).get('e');
+    const filas = [...document.querySelectorAll('tr')].filter((r) => /Transporte /.test(r.textContent));
+    const hecho = (r) => /Hecho/.test(r.textContent);
+    const objetivo = nivelLic(CFG.licenciaObjetivo);
+    const filaObjetivo = filas.find((r) => nivelLic(r.textContent) === objetivo && /Transporte/.test(r.textContent));
+    const yaLlega = filaObjetivo && hecho(filaObjetivo);
+    const boton = [...document.querySelectorAll('button[onclick^="employeesupgrade("]')].find((b) => b.offsetParent && !b.disabled);
+    const siguienteLic = boton ? boton.closest('tr')?.textContent.replace(/\s+/g, ' ').trim().split(' Nivel')[0] : '';
+    if (yaLlega) quitarDeCola(actual);
+    const info = nota(`Objetivo: <b>${CFG.licenciaObjetivo}</b> · ${yaLlega ? 'este camionero ya la tiene ✓' : `siguiente: ${siguienteLic || '—'}`}` +
+      `<br><b>Espacio</b>: ${yaLlega ? 'ir al siguiente camionero' : 'sacar esa licencia'} · <b>N</b> siguiente camionero`);
+    camionerosSinLicencia().then((cola) => { info.innerHTML += `<br>Faltan: ${cola.filter((x) => x !== actual || !yaLlega).length}`; }).catch(() => {});
+    document.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
+      const k = e.key.toLowerCase();
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (!yaLlega && boton) { refrescarTrasAjax(); boton.click(); }
+        else irSiguienteCamionero(actual, info);
+      } else if (k === 'n') { e.preventDefault(); irSiguienteCamionero(actual, info); }
+    });
+  }
+
+  // ===== 3e. Contratos y servicios públicos: marcar la mejor oferta =====
+  // Compara el coste por unidad y hora (técnico, kWh o m³); a igual precio gana la más larga.
+  function marcarOfertas() {
+    const clave = 'oferta.' + pagina;
+    const firmaFila = (r) => [...r.cells].map((c) => [...c.childNodes].filter((n) => !n.classList?.contains('lth-ratio'))
+      .map((n) => n.textContent).join('').trim().replace(/\s+/g, ' ')).join('|');
+    const radios = () => [...document.querySelectorAll('form input[type=radio][name="id"]')];
+    // Pinta (y vuelve a pintar si el juego redibuja algo): verde la mejor por unidad y hora de cada tipo
+    function pintar() {
+      document.querySelectorAll('table').forEach((tb) => {
+        const filas = [...tb.rows].filter((r) => r.querySelector('input[type=radio]')).map((r) => {
+          const txt = firmaFila(r);
+          const coste = num((txt.match(/€ ?([\d.,]+) ?\/ ?hora/) || [])[1]);
+          const cant = txt.match(/([\d.,]+) (Técnicos|kWh|m3)/);
+          const horas = num((txt.match(/(\d+) Horas/) || [])[1]);
+          const unidad = cant ? cant[2] : '?';
+          const celdaCoste = [...r.cells].find((c) => /\/ ?hora/.test(c.textContent));
+          return { r, unidad, ratio: coste / (cant ? num(cant[1]) : NaN), horas, celdaCoste };
+        }).filter((f) => isFinite(f.ratio));
+        const grupos = {};
+        filas.forEach((f) => { (grupos[f.unidad] = grupos[f.unidad] || []).push(f); });
+        Object.values(grupos).forEach((g) => {
+          g.sort((a, b) => a.ratio - b.ratio || b.horas - a.horas);
+          g.forEach((f, i) => {
+            const fondo = i === 0 ? 'rgb(187, 247, 208)' : i === 1 ? 'rgb(240, 253, 244)' : '';
+            if (f.r.style.backgroundColor !== fondo) f.r.style.backgroundColor = fondo;
+            if (f.celdaCoste && !f.celdaCoste.querySelector('.lth-ratio')) {
+              const d = document.createElement('div');
+              d.className = 'lth-ratio';
+              d.style.cssText = 'font-size:11px;color:#16a34a;white-space:nowrap';
+              d.textContent = `${f.ratio.toLocaleString('es-ES', { maximumFractionDigits: 3 })} €/${f.unidad === 'Técnicos' ? 'técnico' : f.unidad}·h`;
+              f.celdaCoste.appendChild(d);
+            }
+          });
+        });
+        // Recuadro azul en la opción marcada
+        radios().forEach((x) => {
+          const r = x.closest('tr'); if (!r) return;
+          const o = x.checked ? '3px solid #3b82f6' : '';
+          if (r.style.outline !== o) { r.style.outline = o; r.style.outlineOffset = '-3px'; }
+        });
+      });
+    }
+    // Recuerda la opción elegida y la vuelve a marcar al recargar (tras «Aceptar contrato»)
+    function recordar(x) {
+      store.set(clave, { valor: x.value, firma: firmaFila(x.closest('tr')) });
+      pintar();
+    }
+    function restaurar() {
+      const g = store.get(clave, null);
+      if (!g) return;
+      const x = radios().find((y) => firmaFila(y.closest('tr')) === g.firma) || radios().find((y) => y.value === g.valor);
+      if (x && !x.checked) { radios().forEach((y) => { y.checked = y === x; }); x.closest('tr').scrollIntoView({ block: 'center' }); }
+    }
+    document.addEventListener('change', (e) => { if (e.target.matches?.('input[type=radio][name="id"]')) recordar(e.target); }, true);
+    document.addEventListener('click', (e) => {
+      const r = e.target.closest?.('tr'); const x = r && r.querySelector('input[type=radio][name="id"]');
+      if (x) setTimeout(() => recordar(x), 0);
+    }, true);
+    // Espacio/Enter = Aceptar contrato con la opción marcada · ↑↓ = cambiar de opción
+    document.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.altKey || e.metaKey || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName) && document.activeElement.type !== 'radio') return;
+      const rs = radios(); const i = rs.findIndex((x) => x.checked);
+      if (e.key === ' ' || e.key === 'Enter') {
+        const b = document.querySelector('#accept');
+        if (b && i >= 0) { e.preventDefault(); b.click(); }
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const x = rs[Math.max(0, Math.min(rs.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))];
+        if (x) { x.checked = true; recordar(x); x.closest('tr').scrollIntoView({ block: 'nearest' }); }
+      }
+    }, true);
+    restaurar();
+    pintar();
+    // El juego acepta el contrato en segundo plano (AJAX), refresca la tabla y desmarca la opción:
+    // al terminar cada petición se vuelve a marcar la recordada (y por si el navegador repone el formulario al cargar)
+    const reponer = () => { restaurar(); pintar(); guardarContratos(); };
+    if (W.jQuery) W.jQuery(W.document).on('ajaxComplete', () => { setTimeout(reponer, 50); setTimeout(reponer, 400); });
+    window.addEventListener('load', () => setTimeout(reponer, 50));
+    new MutationObserver(() => pintar()).observe(document.body, { childList: true, subtree: true });
+    nota('Verde: la más barata por unidad y hora de cada tipo (a igualdad, la más larga)' +
+      '<br><b>Espacio</b> acepta la opción marcada (se recuerda) · <b>↑↓</b> cambia de opción');
+  }
+
+  // ===== 3g. Edificios: lo que cuesta un camión más =====
+  // Lee el precio del siguiente nivel de garaje y almacén y le suma cabina, remolque, accesorios y personal.
+  function costeAmpliar() {
+    const t = document.body.innerText;
+    const edificio = (nombre) => {
+      const i = t.indexOf(nombre + ' Nivel');
+      if (i < 0) return null;
+      const seg = t.slice(i, i + 500);
+      const nivel = num((seg.match(/Nivel (\d+)/) || [])[1]);
+      const m = seg.match(/Dinero\s*\+\s*€\s*([\d.]+)\s*-\s*[−-]\s*€\s*([\d.]+)/);
+      return m ? { nivel, devuelve: num(m[1]), cuesta: num(m[2]) } : null;
+    };
+    const garaje = edificio('Garaje');
+    const almacen = edificio('Almacén');
+    if (!garaje || !almacen) return;
+    const objetivo = nivelLic(CFG.licenciaObjetivo);
+    const licencias = Object.values(REMOLQUES).filter((r, i) => i > 0 && i <= objetivo).reduce((a, r) => a + r.licencia, 0);
+    const partes = [
+      [`Garaje nivel ${garaje.nivel + 1}`, garaje.cuesta],
+      [`Almacén nivel ${almacen.nivel + 1}`, almacen.cuesta],
+      [`Cabina ${AJ.cabina}`, CAB.precio],
+      [AJ.remolque, REM.precio],
+      ['Navegación + bloqueo', CFG.accesorios],
+      ['Empleado de almacén + gerente', 2 * CFG.empleado],
+    ];
+    const conCamionero = CFG.empleado + licencias;
+    const total = partes.reduce((a, [, v]) => a + v, 0);
+    // Lo que deja al día un camión con el remolque estándar (vehículos nuevos)
+    const km = CFG.kmViajeTipico;
+    const costeKm = CFG.combustibleEurL / CAB.kmPorLitro + CFG.mantBaseKm + CFG.camioneroEurKm;
+    const netoViaje = REM.pagoFijo + REM.pagoKm * km - km * costeKm - CFG.fijoPorViaje;
+    const fijoDia = CFG.seguroDia + CAB.depDia + REM.precio * REM.depPct;
+    const netoDia = AJ.viajesPorDia * netoViaje - fijoDia;
+    nota(`<b>Un camión más (${AJ.cabina} + ${AJ.remolque})</b><br>` +
+      partes.map(([k, v]) => `${k}: ${fmt(v)} €`).join('<br>') +
+      `<br><b>Total: ${fmt(total)} €</b> con un camionero que ya tengas` +
+      `<br>Con camionero nuevo y licencias hasta ${CFG.licenciaObjetivo}: ${fmt(total + conCamionero)} €` +
+      `<br>Gastos fijos: ${fmt(fijoDia)} €/día (seguro y depreciación)` +
+      `<br>Neto estimado: ~${fmt(netoDia)} €/día con ${AJ.viajesPorDia} viajes de ${km} km → ~${fmt(total / netoDia)} días para recuperarlo` +
+      `<br><span style="color:#9ca3af">Solo compensa si los camiones no te están esperando a ti</span>`);
+  }
+
+  // ===== 4. Garaje: exportar toda la flota =====
+  function leerTarjetas(doc, prefijo) {
+    const re = new RegExp('^' + prefijo + ' [\\d.]+$');
+    const titulos = [...doc.querySelectorAll('div, h3, h4, h5, span, b')].filter((e) =>
+      re.test(e.textContent.trim()) && ![...e.children].some((h) => re.test(h.textContent.trim())));
+    return titulos.map((t) => {
+      let c = t;
+      while (c.parentElement && !/Información/.test(c.textContent)) c = c.parentElement;
+      const txt = c.textContent.replace(/\s+/g, ' ');
+      const btn = c.querySelector('[onclick*="&t="]');
+      const id = btn ? (btn.getAttribute('onclick').match(/&t=(\d+)/) || [])[1] : '';
+      return {
+        tipo: prefijo,
+        nombre: t.textContent.trim(),
+        id: id || '',
+        edad_anios: num((txt.match(/([\d,]+) años/) || [])[1]),
+        condicion: num((txt.match(/(\d+) %/) || [])[1]),
+        localizacion: ((txt.match(/% (.+?) €/) || [])[1] || '').trim(),
+        valor: num((txt.match(/€ ([\d.]+)/) || [])[1]),
+        accion: ((txt.match(/Acción: (.+?) (Reparar|Información)/) || [])[1] || '').trim(),
+      };
+    });
+  }
+
+  async function exportarFlota(b) {
+    b.disabled = true;
+    const original = b.textContent;
+    const flota = [];
+    try {
+      for (const [param, prefijo] of [['ptrucks', 'Camión'], ['ptrailers', 'Remolque']]) {
+        for (let p = 1; p <= 50; p++) {
+          b.textContent = `Leyendo ${prefijo.toLowerCase()}s, pág. ${p}…`;
+          const doc = await cargarDoc(`index.php?a=garage&${param}=${p}`);
+          const antes = flota.length;
+          leerTarjetas(doc, prefijo).forEach((v) => {
+            if (!flota.some((f) => f.nombre === v.nombre)) flota.push(v);
+          });
+          if (flota.length === antes) break;
+        }
+      }
+      const cols = ['tipo', 'nombre', 'id', 'edad_anios', 'condicion', 'localizacion', 'valor', 'accion'];
+      const csv = ['fecha;' + cols.join(';'),
+        ...flota.map((f) => hoy() + ';' + cols.map((k) => String(f[k]).replace('.', ',')).join(';'))].join('\n');
+      copiar(csv, `flota_${hoy()}.csv`);
+      b.textContent = `${flota.length} vehículos copiados ✓`;
+    } catch (e) {
+      console.error('[LTH]', e);
+      b.textContent = 'Error, mira la consola';
+    }
+    setTimeout(() => { b.textContent = original; b.disabled = false; }, 4000);
+  }
+
+  // Aviso de renovación: edad media de la flota, coste del desgaste y si compensa rehacerla ya
+  async function avisoRenovacion() {
+    const info = nota('Calculando el desgaste de la flota…');
+    // Como mucho una vez cada 10 minutos, para no hacer demasiadas llamadas al juego
+    const cache = store.get('avisoRenovacion', null);
+    if (cache && Date.now() - cache.t < 10 * 60 * 1000) { info.innerHTML = cache.html; return; }
+    try {
+      const flota = [];
+      for (const [param, prefijo] of [['ptrucks', 'Camión'], ['ptrailers', 'Remolque']]) {
+        for (let p = 1; p <= 50; p++) {
+          const doc = p === 1 && param === 'ptrucks' ? document : await cargarDoc(`index.php?a=garage&${param}=${p}`);
+          const antes = flota.length;
+          leerTarjetas(doc, prefijo).forEach((v) => { if (!flota.some((f) => f.nombre === v.nombre)) flota.push(v); });
+          if (flota.length === antes) break;
+        }
+      }
+      const edades = flota.map((f) => f.edad_anios).filter((x) => isFinite(x));
+      if (!edades.length) { info.textContent = ''; return; }
+      const edad = edades.reduce((a, b) => a + b, 0) / edades.length;
+      store.set('edadFlota', edad);
+      const camiones = flota.filter((f) => f.tipo === 'Camión').length;
+      // Sobrecoste de mantenimiento frente a vehículos nuevos, por conjunto y día
+      const extraDia = CFG.mantPorAnioKm * edad * CFG.kmPorDia;
+      // Coste de renovar un conjunto: el primer día de depreciación (el concesionario paga el valor íntegro)
+      const coste = CFG.precioCabina * CFG.depCabinaPct + CFG.precioRemolque * CFG.depRemolquePct + CFG.costeRenovarExtra;
+      // El sobrecoste crece lineal con la edad: el óptimo es renovar cada √(2·coste/crecimiento) días
+      const crece = CFG.mantPorAnioKm * 0.25 * CFG.kmPorDia;
+      const diasOptimos = Math.sqrt((2 * coste) / crece);
+      const edadOptima = diasOptimos / 4;
+      const toca = edad >= edadOptima;
+      info.innerHTML = `<b>Desgaste de la flota</b><br>Edad media: ${edad.toFixed(1).replace('.', ',')} años · mant. ${mantKm().toFixed(2).replace('.', ',')} €/km` +
+        `<br>Sobrecoste frente a nuevos: ${fmt(extraDia)} €/día por camión, ${fmt(extraDia * camiones)} €/día la flota` +
+        `<br>Compensa renovar a partir de ~${edadOptima.toFixed(1).replace('.', ',')} años (${fmt(diasOptimos)} días)` +
+        `<br><b style="color:${toca ? '#f87171' : '#86efac'}">${toca ? '⚠ Vale la pena rehacer la flota ya' : '✓ Aún no compensa renovar'}</b>`;
+      store.set('avisoRenovacion', { t: Date.now(), html: info.innerHTML });
+    } catch (e) {
+      console.error('[LTH]', e);
+      info.textContent = 'No pude calcular el desgaste (mira la consola)';
+    }
+  }
+
+  // ===== 5. Inicio: historial diario de la empresa =====
+  function registrarInicio() {
+    const t = document.body.textContent.replace(/\s+/g, ' ');
+    const dato = (etiqueta) => num((t.match(new RegExp('€ ?([\\d.]+) ' + etiqueta)) || [])[1]);
+    const fila = {
+      fecha: hoy(),
+      hora: new Date().toTimeString().slice(0, 5),
+      liquido: dato('Cuenta de pago'),
+      ahorros: dato('Cuenta de ahorros'),
+      activos: dato('Activos'),
+      ganancias_hoy: dato('Ganancias'),
+    };
+    const temp = (t.match(/(Primavera|Verano|Otoño|Invierno) Temporada actual/) || [])[1];
+    if (temp) store.set('temporada', temp);
+    if (!isFinite(fila.liquido)) return;
+    const hist = store.get('historial', []).filter((h) => h.fecha !== fila.fecha);
+    hist.push(fila);
+    store.set('historial', hist.slice(-120));
+    // Evolución: patrimonio (líquido + ahorros + activos) de los últimos 14 días y lo que cambió cada día
+    const total = (h) => (h.liquido || 0) + (h.ahorros || 0) + (h.activos || 0);
+    const ult = hist.slice(-14);
+    if (ult.length >= 2) {
+      const vals = ult.map(total);
+      const min = Math.min(...vals), max = Math.max(...vals), ancho = 270, alto = 46;
+      const pts = vals.map((v, i) => `${(i / (vals.length - 1)) * ancho},${alto - 4 - ((v - min) / ((max - min) || 1)) * (alto - 8)}`).join(' ');
+      const filas = ult.slice(-7).reverse().map((h, i, arr) => {
+        const prev = hist[hist.indexOf(h) - 1];
+        const dif = prev ? total(h) - total(prev) : NaN;
+        return `${h.fecha.slice(5)} · ${(total(h) / 1e6).toFixed(2).replace('.', ',')} M€` +
+          (isFinite(dif) ? ` <span class="${dif >= 0 ? 'lth-ok' : 'lth-mal'}">${dif >= 0 ? '+' : ''}${fmt(dif)} €</span>` : '');
+      });
+      nota(`Patrimonio (líquido + ahorros + activos)<br><span class="lth-cifra">${(total(fila) / 1e6).toFixed(2).replace('.', ',')} M€</span>` +
+        `<svg width="${ancho}" height="${alto}" style="display:block;margin:4px 0"><polyline points="${pts}" fill="none" stroke="#4ade80" stroke-width="2"/></svg>` +
+        `<span class="lth-dim">${filas.join('<br>')}</span>`);
+    }
+    boton(`Copiar historial (${hist.length} días)`, () => {
+      const cols = Object.keys(fila);
+      copiar([cols.join(';'), ...store.get('historial', []).map((h) => cols.map((k) => h[k] ?? '').join(';'))].join('\n'),
+        `historial_${hoy()}.csv`);
+    });
+  }
+
+
+  // ===== 6. Flota por ciudad: camiones, personal y cargas aceptadas (pocas llamadas, con caché) =====
+  // Una carga en estos estados tiene el camión ocupado y lo dejará en su destino; en «Terminación» ya está libre en el garaje
+  const EN_CAMINO = ['Cargando', 'Cargado', 'Conduciendo', 'Llegado', 'Descargando', 'Descargado'];
+  const espera = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  // Tarjeta de un camión en el garaje: «Camión 15.179 0,5 años 100 % Calais € 78.654 Acción: Nada»
+  // (los que conducen dicen «En camino» y no traen «Acción»)
+  function tarjetaCamion(el) {
+    let c = el;
+    while (c.parentElement && c.parentElement !== c.ownerDocument.body &&
+      (c.parentElement.textContent.replace(/\s+/g, ' ').match(/Camión [\d.]+ [\d,]+ años/g) || []).length <= 1) c = c.parentElement;
+    return c;
+  }
+  function leerCamionesGaraje(doc) {
+    const vistos = new Set();
+    return [...doc.querySelectorAll('[onclick*="garage_truck"], a[href*="garage_truck"]')].map(tarjetaCamion)
+      .filter((c) => !vistos.has(c) && vistos.add(c)).map((c) => {
+        const copia = c.cloneNode(true);
+        copia.querySelectorAll('script').forEach((x) => x.remove());
+        const t = copia.textContent.replace(/\s+/g, ' ');
+        // Con temporizador (Repostando, Cargando…) la tarjeta no dice «Acción:», solo la palabra tras el precio
+        const loc = (t.match(/% (.+?) €/) || [])[1]?.trim() || '';
+        const acc = (t.match(/Acción: (\S+)/) || t.match(/€ [\d.]+ (?!Reparar)(\S+)/) || [])[1] || (loc === 'En camino' ? 'Conduciendo' : '?');
+        return { id: (t.match(/Camión ([\d.]+)/) || [])[1], loc, acc };
+      }).filter((x) => x.id);
+  }
+  function leerPersonal(doc) {
+    const out = [];
+    doc.querySelectorAll('table').forEach((tb) => {
+      if (!tb.rows.length) return;
+      const cab = [...tb.rows[0].cells].map((c) => c.textContent.trim());
+      const iL = cab.indexOf('Localización'), iA = cab.indexOf('Acción');
+      if (iL < 0 || iA < 0) return;
+      [...tb.rows].slice(1).forEach((r) => {
+        const c = [...r.cells].map((x) => x.textContent.replace(/\s+/g, ' ').trim());
+        const m = (c[1] || '').match(/^(\S+) ([\d.]+)/);
+        const e = (r.querySelector('a[href*="employees_select"]')?.getAttribute('href').match(/[?&]e=(\d+)/) || [])[1];
+        if (m) out.push({ rol: m[1], id: m[2], e, loc: c[iL], acc: c[iA], fila: r });
+      });
+    });
+    return out;
+  }
+  async function datosFlota(forzar = false) {
+    const cache = forzar ? null : store.get('flota.cache', null);
+    let camiones, personal, leido;
+    if (cache && Date.now() - cache.t < 2 * 60 * 1000) ({ camiones, personal } = cache), (leido = cache.t);
+    else {
+      camiones = []; personal = [];
+      for (let p = 1; p <= 20; p++) {
+        const nuevos = leerCamionesGaraje(await cargarDoc(`index.php?a=garage&ptrucks=${p}`)).filter((c) => !camiones.some((x) => x.id === c.id));
+        if (!nuevos.length) break;
+        camiones.push(...nuevos);
+      }
+      for (let p = 1; p <= 20; p++) {
+        // Una petición trae la página p de camioneros y de mozos de almacén a la vez
+        const nuevos = leerPersonal(await cargarDoc(`index.php?a=employees&ptruckers=${p}&pwhemployees=${p}`))
+          .filter((e) => !personal.some((x) => x.id === e.id)).map(({ fila, ...e }) => e);
+        if (!nuevos.length) break;
+        personal.push(...nuevos);
+      }
+      leido = Date.now();
+      store.set('flota.cache', { t: leido, camiones, personal });
+      store.set('nCamiones', camiones.length);
+    }
+    const cargas = pagina === 'warehouse' ? leerCargas(document) : leerCargas(await cargarDoc('index.php?a=warehouse'));
+    return { camiones, personal, cargas, leido };
+  }
+  // Por ciudad: camiones libres ahí + los que van de camino, camioneros igual, y cargas aceptadas que salen de ahí
+  function balancePorCiudad({ camiones, personal, cargas }, extra = {}) {
+    const b = {};
+    const de = (x) => (b[x] = b[x] || { aqui: 0, llegan: 0, camioneros: 0, mozos: 0, aceptadas: 0 });
+    // En su ciudad y sin carga entre manos (Nada, Repostando, Reparando…) = disponible ahí; lo que carga, descarga
+    // o conduce ya cuenta por su carga, en el destino
+    const ocupado = (c) => c.loc === 'En camino' || ['Cargando', 'Descargando', 'Conduciendo'].includes(c.acc);
+    camiones.filter((c) => c.loc && !ocupado(c)).forEach((c) => de(c.loc).aqui++);
+    cargas.filter((c) => EN_CAMINO.includes(c.estado) && c.destino).forEach((c) => { de(c.destino).llegan++; de(c.destino).camioneros++; });
+    personal.filter((e) => e.acc === 'Nada').forEach((e) => { if (e.rol === 'Camionero') de(e.loc).camioneros++; else if (e.rol === 'Empleado') de(e.loc).mozos++; });
+    cargas.filter((c) => c.estado === 'Aceptado' && c.origen).forEach((c) => de(c.origen).aceptadas++);
+    Object.entries(extra).forEach(([x, n]) => { de(x).aceptadas += n; });
+    return b;
+  }
+  function htmlBalance(b) {
+    const filas = Object.entries(b).filter(([, v]) => v.aqui + v.llegan + v.aceptadas > 0)
+      .sort((x, y) => (y[1].aqui + y[1].llegan) - (x[1].aqui + x[1].llegan));
+    if (!filas.length) return 'Sin camiones libres ni cargas aceptadas';
+    return filas.map(([x, v]) => {
+      const camiones = v.aqui + v.llegan;
+      const cupo = Math.min(camiones, v.camioneros) - v.aceptadas;
+      const estado = cupo > 0 ? `<span class="lth-ok">puedes coger ${cupo}</span>`
+        : cupo === 0 ? '<span class="lth-ok">completo ✓</span>' : `<span class="lth-mal">${-cupo} de más</span>`;
+      return `<b>${x}</b>: ${estado}<br><span class="lth-dim">${camiones} camiones (${v.aqui} aquí${v.llegan ? ` + ${v.llegan} llegando` : ''}) · ` +
+        `${v.camioneros} camioneros · ${v.aceptadas} aceptadas</span>`;
+    }).join('<br>');
+  }
+  // En Viajes: el balance por ciudad, que se actualiza al aceptar cada viaje sin volver a pedir nada
+  let balanceVivo = null; // () => balance por ciudad actual, para el aviso al aceptar
+  let avisoAceptar = null; // { firma, t } del último aviso de ciudad completa
+  const cupoCiudad = (b, x) => {
+    const v = b[x];
+    return v ? Math.min(v.aqui + v.llegan, v.camioneros) - v.aceptadas : 0;
+  };
+  // Atenúa los viajes que salen de ciudades sin camiones y, menos, los de ciudades ya completas
+  function atenuarViajes() {
+    if (!balanceVivo) return;
+    const b = balanceVivo();
+    listas.forEach((l) => l.filas.forEach(({ r, f }) => {
+      if (!f?.salida) return;
+      const v = b[f.salida];
+      const op = !v || v.aqui + v.llegan === 0 ? '0.35' : cupoCiudad(b, f.salida) <= 0 ? '0.6' : '';
+      if (r.style.opacity !== op) r.style.opacity = op;
+      r.title = op === '0.35' ? `No tienes camiones en ${f.salida}` : op === '0.6' ? `${f.salida} ya está completa` : '';
+    }));
+  }
+  async function balanceViajes() {
+    const caja = nota('Camiones por ciudad: leyendo…');
+    let datos, extra = {};
+    const pintar = () => {
+      const min = Math.round((Date.now() - datos.leido) / 60000);
+      caja.innerHTML = `Camiones por ciudad <span class="lth-dim">(${datos.camiones.length} camiones · garaje leído ${min ? `hace ${min} min` : 'ahora'})</span><br>` +
+        htmlBalance(balancePorCiudad(datos, extra));
+      balanceVivo = () => balancePorCiudad(datos, extra);
+      atenuarViajes();
+    };
+    // Releer todo: garaje, empleados y almacén (tras comprar camiones, contratar o mover gente)
+    boton('↻ Recalcular camiones por ciudad', async (b) => {
+      b.textContent = 'Leyendo…';
+      try { datos = await datosFlota(true); extra = {}; pintar(); } finally { b.textContent = '↻ Recalcular camiones por ciudad'; }
+    }).classList.add('lth-sec');
+    try {
+      datos = await datosFlota();
+      pintar();
+      if (W.jQuery) W.jQuery(W.document).on('ajaxComplete', (ev, xhr, ajustes) => {
+        if (!/trip_accept/.test(ajustes?.url || '')) return;
+        const salida = (store.get('viajeElegido', null)?.firma || '').split('|')[0];
+        if (salida) { extra[salida] = (extra[salida] || 0) + 1; pintar(); }
+      });
+    } catch (e) { caja.textContent = 'No pude leer la flota (mira la consola)'; console.error('[LTH]', e); }
+  }
+  // En Empleados: enfermos en rojo, parados en ciudades sin camiones en naranja, y resumen de toda la plantilla
+  async function mejorarEmpleados() {
+    const sinCamiones = (loc, datos) => !datos.camiones.some((c) => c.loc === loc) &&
+      !datos.cargas.some((c) => EN_CAMINO.includes(c.estado) && c.destino === loc);
+    const caja = nota('Plantilla: leyendo…');
+    try {
+      const datos = await datosFlota();
+      // Colorea las filas visibles; se repite cuando el juego cambia de página (lo hace sin recargar)
+      const colorear = () => leerPersonal(document).forEach((e) => {
+        const fondo = e.acc === 'Enfermo' ? 'rgb(254, 226, 226)'
+          : e.acc === 'Nada' && sinCamiones(e.loc, datos) ? 'rgb(255, 237, 213)' : '';
+        if (e.fila.style.backgroundColor !== fondo) e.fila.style.backgroundColor = fondo;
+        if (fondo === 'rgb(255, 237, 213)' && !e.fila.title) e.fila.title = `Parado en ${e.loc}: no hay camiones ahí`;
+      });
+      colorear();
+      let pendiente = null;
+      new MutationObserver(() => { clearTimeout(pendiente); pendiente = setTimeout(colorear, 50); })
+        .observe(document.body, { childList: true, subtree: true });
+      const resumen = (rol, nombre) => {
+        const g = datos.personal.filter((e) => e.rol === rol);
+        const enf = g.filter((e) => e.acc === 'Enfermo');
+        const parados = g.filter((e) => e.acc === 'Nada' && sinCamiones(e.loc, datos));
+        const cuenta = (l) => Object.entries(l.reduce((a, e) => ((a[e.loc] = (a[e.loc] || 0) + 1), a), {})).map(([k, v]) => `${k} ×${v}`).join(', ');
+        return `<b>${nombre}</b>: ${g.length}` +
+          (enf.length ? `<br><span class="lth-mal">enfermos ${enf.length}</span> <span class="lth-dim">${cuenta(enf)}</span>` : '') +
+          (parados.length ? `<br><span style="color:#fb923c;font-weight:600">parados sin camiones ${parados.length}</span> <span class="lth-dim">${cuenta(parados)}</span>` : '');
+      };
+      caja.innerHTML = resumen('Camionero', 'Camioneros') + '<br>' + resumen('Empleado', 'Mozos de almacén') +
+        '<br><span class="lth-dim">Rojo: enfermo · naranja: parado donde no hay camiones (para moverlo). Esta página: colores; el resumen cuenta todas las páginas.</span>';
+      // Trasladar a los parados a la ciudad con más camiones, de uno en uno
+      const b = balancePorCiudad(datos);
+      const destino = Object.entries(b).sort((x, y) => (y[1].aqui + y[1].llegan) - (x[1].aqui + x[1].llegan))[0]?.[0];
+      const parados = datos.personal.filter((e) => e.acc === 'Nada' && e.e && sinCamiones(e.loc, datos));
+      if (parados.length && destino) {
+        boton(`🚕 Trasladar ${parados.length} parado(s) a ${destino}`, () => {
+          store.set('trasladoCola', { ids: parados.map((e) => e.e), destino });
+          location.href = `index.php?a=employees_transfer&e=${parados[0].e}`;
+        });
+      }
+      panelEdades(datos);
+    } catch (e) { caja.textContent = 'No pude leer la plantilla (mira la consola)'; console.error('[LTH]', e); }
+  }
+
+  // ===== 7. Neumáticos: se apuntan al ver la ficha de una carga con camión (sin llamadas) =====
+  function apuntarNeumaticos(texto) {
+    const id = (texto.match(/Camión: Camión ([\d.]+)/) || [])[1];
+    const pct = num((texto.match(/Neumáticos: (\d+) ?%/) || [])[1]);
+    if (!id || !isFinite(pct)) return;
+    store.set('neumaticos', { ...store.get('neumaticos', {}), [id]: { pct, t: Date.now() } });
+  }
+  function marcarNeumaticosGaraje() {
+    const vistos = store.get('neumaticos', {});
+    const bajos = [];
+    document.querySelectorAll('[onclick*="garage_truck"], a[href*="garage_truck"]').forEach((el) => {
+      const card = tarjetaCamion(el);
+      if (card.querySelector('.lth-neum')) return;
+      const id = (card.textContent.match(/Camión ([\d.]+)/) || [])[1];
+      const v = id && vistos[id];
+      if (!v) return;
+      const d = document.createElement('div');
+      d.className = 'lth-neum';
+      const color = v.pct < 20 ? '#dc2626' : v.pct < 35 ? '#ea580c' : '#16a34a';
+      d.style.cssText = `font-size:11px;font-weight:600;color:${color}`;
+      const horas = Math.round((Date.now() - v.t) / 3600000);
+      d.textContent = `🛞 ${v.pct} %` + (horas ? ` (visto hace ${horas} h)` : '');
+      card.appendChild(d);
+      if (v.pct < 20) bajos.push(id);
+    });
+    nota(bajos.length ? `<span class="lth-mal">🛞 ${bajos.length} camión(es) con neumáticos bajo el 20 %</span><br><span class="lth-dim">${bajos.join(', ')}</span>`
+      : '<span class="lth-dim">🛞 Neumáticos: se apuntan al asignar camiones a cargas; ninguno bajo el 20 %</span>');
+  }
+
+
+  // ===== 8. Contratos activos: se apuntan al visitar Contratos y Servicios (sin llamadas) =====
+  // Fila de contrato activo: «Técnicos € 11/hora 6 Técnicos 6 02-12-2026 01:20 20 Horas» o «Electricidad 71 kWh € 2/hora 03-12-2026 09:59 45 Horas»
+  const TIPOS_CONTRATO = { contracts: ['Técnicos'], utilities: ['Electricidad', 'Agua'] };
+  function guardarContratos() {
+    const tipos = TIPOS_CONTRATO[pagina];
+    if (!tipos) return;
+    const fin = Object.fromEntries(tipos.map((t) => [t, []]));
+    document.querySelectorAll('tr').forEach((r) => {
+      if (r.querySelector('input[type=radio]')) return; // ofertas, no contratos activos
+      const t = r.textContent.replace(/\s+/g, ' ').trim();
+      // La columna «Termina» dice las horas que LE QUEDAN (no la duración total)
+      const m = t.match(/^(Técnicos|Electricidad|Agua)\b.*?\d{2}-\d{2}-\d{4} \d{2}:\d{2} (\d+) (Horas?|Minutos?)/);
+      if (!m || !fin[m[1]]) return;
+      fin[m[1]].push(Date.now() + +m[2] * (/^Min/.test(m[3]) ? 60000 : 3600000));
+    });
+    store.set('contratos', { ...store.get('contratos', {}), ...Object.fromEntries(tipos.map((t) => [t, { fines: fin[t], visto: Date.now() }])) });
+  }
+  // Avisos en cualquier página: sin técnico (la reparación automática del técnico jefe no funciona) o algo que caduca pronto
+  function avisosContratos() {
+    const c = store.get('contratos', {});
+    const ahora = Date.now();
+    const lineas = [];
+    const NOMBRE = { 'Técnicos': 'técnicos', Electricidad: 'electricidad', Agua: 'agua' };
+    ['Técnicos', 'Electricidad', 'Agua'].forEach((t) => {
+      if (!c[t]) return;
+      const vivos = c[t].fines.filter((f) => f > ahora);
+      if (!vivos.length) {
+        lineas.push(`<span class="lth-mal">⚠ Sin contrato de ${NOMBRE[t]}</span>` +
+          (t === 'Técnicos' ? '<br><span class="lth-dim">sin al menos 1 técnico, el técnico jefe no repara solo</span>' : ''));
+      } else {
+        const min = Math.round((Math.max(...vivos) - ahora) / 60000);
+        if (min < 60) lineas.push(`<span style="color:#fb923c;font-weight:600">⏳ ${NOMBRE[t][0].toUpperCase() + NOMBRE[t].slice(1)}: el último termina en ${min} min</span>`);
+      }
+    });
+    if (!c['Técnicos']) lineas.push('<span class="lth-dim">Entra una vez en Contratos para vigilar el técnico</span>');
+    if (lineas.length) nota(lineas.join('<br>'));
+  }
+
+
+  // ===== 9. Gastos fijos al día y beneficio real (de «Resumen financiero»: 1 lectura cada 30 min como mucho) =====
+  function leerFijos(doc) {
+    const t = doc.body.textContent.replace(/\s+/g, ' ');
+    const v = (etq) => { const m = t.match(new RegExp('([+-])€ ?([\\d.]+) ' + etq + ' / día')); return m ? (m[1] === '-' ? -1 : 1) * num(m[2]) : NaN; };
+    return { seguro: v('Seguro'), deprec: v('Depreciación'), otro: v('Otro'), t: Date.now() };
+  }
+  async function fijosDia() {
+    if (pagina === 'finance') { const f = leerFijos(document); if (isFinite(f.seguro)) store.set('fijosDia', f); return f; }
+    const c = store.get('fijosDia', null);
+    if (c && Date.now() - c.t < 30 * 60 * 1000) return c;
+    const f = leerFijos(await cargarDoc('index.php?a=finance'));
+    if (isFinite(f.seguro)) store.set('fijosDia', f);
+    return f;
+  }
+  async function panelFijos() {
+    const caja = nota('Gastos fijos: leyendo…');
+    try {
+      const f = await fijosDia();
+      if (!isFinite(f.seguro)) { caja.textContent = 'No encontré los gastos fijos en el Resumen financiero'; return; }
+      const fijos = -(f.seguro + f.deprec + (f.otro || 0)); // en positivo = lo que te cuesta el día
+      const n = store.get('nCamiones', 0);
+      const ciclo = store.get('ultimoCiclo', null);
+      let html = `Gastos fijos al día<br><span class="lth-cifra" style="color:#f87171">${fmt(fijos)} €</span>` +
+        `<br><span class="lth-dim">seguro ${fmt(-f.seguro)} · depreciación ${fmt(-f.deprec)} · otros ${f.otro >= 0 ? '+' : ''}${fmt(f.otro)}` +
+        (n ? ` · ${fmt(fijos / n)} €/camión` : '') + '</span>';
+      if (ciclo && ciclo.cargas) {
+        const porViaje = ciclo.neto / ciclo.cargas;
+        const ciclosDia = AJ.viajesPorDia;
+        const realDia = ciclo.neto * ciclosDia - fijos;
+        html += `<br>Un ciclo te deja ~${fmt(ciclo.neto)} € → cubres los fijos con <b>${(fijos / ciclo.neto).toFixed(1).replace('.', ',')}</b> ciclos` +
+          `<br>Con ${ciclosDia} ciclos al día: beneficio real ≈ <span class="${realDia >= 0 ? 'lth-ok' : 'lth-mal'}">${fmt(realDia)} €/día</span>`;
+        if (n) {
+          const coste = CFG.precioCabina + CFG.precioRemolque + CFG.accesorios;
+          const netoCamionDia = porViaje * ciclosDia - fijos / n;
+          html += `<br><span class="lth-dim">Un camión más (${fmt(coste)} € cabina + remolque + accesorios) se paga en ~${netoCamionDia > 0 ? fmt(coste / netoCamionDia) : '∞'} días, sin contar edificios ni personal</span>`;
+        }
+      } else html += '<br><span class="lth-dim">Pasa por el Almacén con cargas en curso para comparar con lo que gana un ciclo</span>';
+      caja.innerHTML = html;
+    } catch (e) { caja.textContent = 'No pude leer el Resumen financiero (mira la consola)'; console.error('[LTH]', e); }
+  }
+
+
+  // ===== 10. Chuleta de atajos: tecla ? (o «? Atajos» en el panel) =====
+  const VIAJES_ATAJOS = [['↑ ↓', 'Elegir viaje (el mejor queda junto al botón)'], ['Espacio / Enter', 'Aceptar el viaje marcado; se queda marcado para repetir'],
+    ['Espacio ×2', 'Si la ciudad de salida ya está completa, el primero avisa y el segundo acepta igual'], ['Clic en la fila', 'Marcar ese viaje']];
+  const ATAJOS = {
+    trips: VIAJES_ATAJOS, trips_all: VIAJES_ATAJOS, concernfreights: VIAJES_ATAJOS,
+    warehouse: [['Botón «Abrir…»', 'Ir a la siguiente carga que te espera']],
+    freight: [['1', 'Asignar empleados'], ['2', 'Asignar camión'], ['3', 'Asignar remolque'], ['A', 'Asignar todo (premium)'],
+      ['D', 'Acción principal: cargar, conducir, descargar, terminar'], ['N', 'Siguiente carga pendiente (mismo bloque)'],
+      ['Espacio', 'El siguiente paso que falte; si el combustible no llega, el primero solo avisa']],
+    fuelstation: [['C', 'Repostar el marcado con la corporación'], ['P', 'Repostar en estación pública'], ['T', 'Repostar del tanque propio'],
+      ['Espacio', 'Repostar con la fuente por defecto'], ['S', 'Saltar este camión'], ['N', 'Página siguiente']],
+    garage_truck: [['Espacio', 'Montar navegación → bloqueo → ir al siguiente al que le falte'], ['N', 'Siguiente camión con algo pendiente'], ['V V', 'Vender y pasar al siguiente']],
+    garage_trailer: [['N', 'Siguiente remolque'], ['V V', 'Vender y pasar al siguiente']],
+    truckstore: [['Espacio', 'Comprar otra cabina del modelo marcado']],
+    trailerstore: [['Espacio', 'Comprar otro remolque del modelo marcado']],
+    employees_upgrade: [['Espacio', 'Subir la licencia hasta el objetivo y pasar al siguiente camionero'], ['N', 'Siguiente camionero']],
+    contracts: [['↑ ↓', 'Cambiar de oferta'], ['Espacio / Enter', 'Aceptar la oferta marcada (se queda marcada)']],
+    utilities: [['↑ ↓', 'Cambiar de oferta'], ['Espacio / Enter', 'Aceptar la oferta marcada (se queda marcada)']],
+  };
+  const ATAJOS_SIEMPRE = [['H', 'Plegar / desplegar el panel'], ['?', 'Esta chuleta'], ['Esc', 'Cerrar la chuleta']];
+  function chuleta() {
+    const ya = document.getElementById('lth-chuleta');
+    if (ya) { ya.remove(); return; }
+    const fila = ([k, d]) => `<tr><td style="padding:6px 14px 6px 0;white-space:nowrap;vertical-align:top">` +
+      (/^(Clic|Botón)/.test(k) ? [`<b style="color:#fde68a">${k}</b>`] : k.split(' ')).map((x) => (x.startsWith('<b') ? x : (/^[×/]/.test(x) || x === '/' ? x : `<kbd style="display:inline-block;min-width:22px;text-align:center;padding:3px 8px;margin:0 2px;border:1px solid #4b5563;border-bottom-width:3px;border-radius:6px;background:#1f2937;color:#fde68a;font:600 14px system-ui">${x}</kbd>`))).join(' ') +
+      `</td><td style="padding:6px 0;color:#e5e7eb">${d}</td></tr>`;
+    const propios = ATAJOS[pagina] || [];
+    const fondo = document.createElement('div');
+    fondo.id = 'lth-chuleta';
+    fondo.style.cssText = 'position:fixed;inset:0;z-index:100001;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center';
+    fondo.innerHTML = `<div style="background:#111827;color:#e5e7eb;border:1px solid #374151;border-radius:12px;padding:20px 24px;max-width:560px;width:90%;font:15px/1.5 system-ui;box-shadow:0 10px 40px rgba(0,0,0,.5)">
+      <div style="font-size:18px;font-weight:700;margin-bottom:10px">Atajos en esta página</div>
+      ${propios.length ? `<table style="border-collapse:collapse;width:100%">${propios.map(fila).join('')}</table>` : '<div style="color:#9ca3af">Esta página no tiene atajos propios.</div>'}
+      <div style="font-size:13px;color:#9ca3af;margin:14px 0 4px;text-transform:uppercase;letter-spacing:.05em">En todas las páginas</div>
+      <table style="border-collapse:collapse;width:100%;font-size:14px">${ATAJOS_SIEMPRE.map(fila).join('')}</table></div>`;
+    fondo.addEventListener('click', (e) => { if (e.target === fondo) fondo.remove(); });
+    document.body.appendChild(fondo);
+  }
+  document.addEventListener('keydown', (e) => {
+    if (/input|textarea|select/i.test(e.target.tagName) || e.target.isContentEditable) return;
+    if (e.key === '?') { e.preventDefault(); chuleta(); }
+    else if (e.key === 'Escape') document.getElementById('lth-chuleta')?.remove();
+  });
+
+
+  // ===== 11. Traslados: Espacio traslada al destino sugerido y pasa al siguiente parado =====
+  function mejorarTraslado() {
+    const actual = new URLSearchParams(location.search).get('e');
+    const cola = store.get('trasladoCola', null);
+    const sel = document.getElementById('cityid');
+    const form = document.getElementById('transferemployee');
+    if (!sel || !form) return;
+    const destino = cola?.destino;
+    const opcion = destino && [...sel.options].find((o) => o.text.trim() === destino);
+    if (opcion) { sel.value = opcion.value; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+    const resto = (cola?.ids || []).filter((x) => x !== actual);
+    const info = nota((destino ? `Destino: <b>${destino}</b>` : 'Elige destino') +
+      (cola ? ` · quedan ${resto.length} después de este` : '') +
+      '<br><b>Espacio</b>: trasladar y pasar al siguiente · <b>N</b>: saltar este');
+    const siguiente = () => {
+      store.set('trasladoCola', cola ? { ...cola, ids: resto } : null);
+      if (resto.length) location.href = `index.php?a=employees_transfer&e=${resto[0]}`;
+      else { info.innerHTML = '<span class="lth-ok">No quedan parados por trasladar ✓</span>'; store.set('flota.cache', null); }
+    };
+    let enviado = false;
+    if (W.jQuery) W.jQuery(W.document).on('ajaxComplete', (ev, xhr, aj) => {
+      if (enviado && /employees_transfer/.test(aj?.url || '')) setTimeout(siguiente, 900);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (enviado || !sel.value) return;
+        enviado = true;
+        form.querySelector('[type=submit]')?.click();
+      } else if (e.key.toLowerCase() === 'n') { e.preventDefault(); siguiente(); }
+    });
+  }
+
+  // ===== 12. Jubilaciones: la edad sale en la ficha de cada empleado (la lista no la trae) =====
+  // La ficha lo explica: «1 Día = 1 año (Sus empleados se jubilan a la edad de 65 años.)».
+  // Se apunta al ver una ficha y con «Revisar edades» (lento, a propósito).
+  const DIAS_POR_ANIO = 1;
+  const edadHoy = (x) => x.edad + (Date.now() - x.t) / (DIAS_POR_ANIO * 86400000);
+  const diasParaJubilar = (x) => (CFG.edadJubilacion - edadHoy(x)) * DIAS_POR_ANIO;
+  function apuntarEdad(doc, e) {
+    const t = doc.body.textContent.replace(/\s+/g, ' ');
+    const edad = num((t.match(/Edad: (\d+) años/) || [])[1]);
+    if (!e || !isFinite(edad)) return;
+    const nombre = (t.match(/Nombre: (.+?) Cambiar nombre/) || [])[1] || '';
+    const jub = num((doc.querySelector('[data-tooltip*="jubilan"]')?.getAttribute('data-tooltip').match(/edad de (\d+)/) || [])[1]);
+    if (isFinite(jub) && jub !== CFG.edadJubilacion) store.set('ajustes', { ...store.get('ajustes', {}), edadJubilacion: jub });
+    store.set('edades', { ...store.get('edades', {}), [e]: { edad, t: Date.now(), nombre } });
+  }
+  function panelEdades(datos) {
+    const vivos = new Set(datos.personal.map((x) => x.e));
+    // Fuera los que ya no están (jubilados o despedidos)
+    const conIds = datos.personal.some((x) => x.e); // datos guardados de una versión anterior no traen el id
+    const edades = Object.fromEntries(Object.entries(store.get('edades', {})).filter(([e]) => !conIds || vivos.has(e)));
+    if (conIds) store.set('edades', edades);
+    const lista = Object.entries(edades).filter(([e]) => vivos.has(e)).map(([e, x]) => ({ e, ...x, dias: diasParaJubilar(x) }))
+      .sort((a, b) => a.dias - b.dias);
+    const sinDato = datos.personal.filter((x) => x.e && !edades[x.e]).length;
+    nota(`🎂 Jubilaciones (a los ${CFG.edadJubilacion}):` +
+      (lista.length ? '<br>' + lista.slice(0, 5).map((x) => `<span class="${x.dias < 2 ? 'lth-mal' : x.dias < 5 ? '' : 'lth-dim'}">` +
+        `${x.nombre || x.e}: ${Math.floor(edadHoy(x))} años → ${x.dias <= 0 ? 'ya' : `en ~${Math.ceil(x.dias)} días`}</span>`).join('<br>') : ' sin datos aún') +
+      (sinDato ? `<br><span class="lth-dim">${sinDato} sin edad apuntada</span>` : ''));
+    boton(`🎂 Revisar edades (${sinDato || datos.personal.length} fichas, ~${Math.ceil((sinDato || datos.personal.length) * 1.3 / 60)} min)`, async (b) => {
+      const pend = datos.personal.filter((x) => x.e && (sinDato ? !edades[x.e] : true));
+      for (let i = 0; i < pend.length; i++) {
+        b.textContent = `Leyendo edades ${i + 1}/${pend.length}…`;
+        try { apuntarEdad(await cargarDoc(`index.php?a=employees_select&e=${pend[i].e}`), pend[i].e); } catch (e) { console.error('[LTH]', e); }
+        await espera(1300); // despacio, para no provocar la pantalla de espera
+      }
+      location.reload();
+    }).classList.add('lth-sec');
+  }
+  // Aviso en cualquier página si alguien se jubila en menos de 2 días (2 años de juego)
+  function avisoJubilaciones() {
+    const pronto = Object.values(store.get('edades', {})).filter((x) => diasParaJubilar(x) < 2);
+    if (pronto.length) nota(`<span class="lth-mal">🎂 ${pronto.length} empleado(s) se jubilan en menos de 2 días</span> <span class="lth-dim">(mira Empleados)</span>`);
+  }
+
+
+  // ===== 13. Combustible de la corporación por país (Edificios de la corporación → Estaciones de servicio) =====
+  // Cada fila trae «new ProgressBar('fuel1', 0, 30000, 22388, 22388)»: máximo y litros actuales
+  function leerCombustibleCorp(doc) {
+    const out = {};
+    const tb = [...doc.querySelectorAll('table')].find((t) => /Combustible \(L\)/.test(t.textContent));
+    if (!tb) return out;
+    [...tb.rows].slice(1).forEach((r) => {
+      const pais = r.cells[0]?.textContent.trim();
+      const m = (r.cells[1]?.innerHTML || '').match(/ProgressBar\('[^']+',\s*0,\s*(\d+),\s*([\d.]+)/);
+      if (pais && m) out[pais] = { max: +m[1], litros: Math.round(+m[2]) };
+    });
+    return out;
+  }
+  async function combustibleCorp(forzar = false) {
+    const c = store.get('corpFuel', null);
+    if (!forzar && c && Date.now() - c.t < 10 * 60 * 1000) return c;
+    const doc = pagina === 'concernbuildings' && /concernfuelstations/.test(location.search)
+      ? document : await cargarDoc('index.php?a=concernbuildings&t=concernfuelstations');
+    const paises = leerCombustibleCorp(doc);
+    if (!Object.keys(paises).length) return c;
+    const nuevo = { t: Date.now(), paises };
+    store.set('corpFuel', nuevo);
+    return nuevo;
+  }
+  // Una línea fija en el panel de todas las páginas con el depósito de los países vigilados
+  async function panelCombustibleCorp() {
+    const vigilar = String(CFG.paisesCombustible || '').split(',').map((x) => x.trim()).filter(Boolean);
+    if (!vigilar.length) return;
+    const caja = nota('<span class="lth-dim">⛽ Corporación: leyendo…</span>');
+    try {
+      const c = await combustibleCorp(pagina === 'fuelstation');
+      if (!c) { caja.innerHTML = '<span class="lth-dim">⛽ No pude leer el combustible de la corporación</span>'; return; }
+      caja.innerHTML = vigilar.map((p) => {
+        const v = c.paises[p];
+        if (!v) return `<span class="lth-dim">⛽ ${p}: no aparece en la corporación</span>`;
+        const pct = Math.round((v.litros / v.max) * 100);
+        const clase = pct < 25 ? 'lth-mal' : pct < 50 ? '' : 'lth-dim';
+        const color = pct >= 25 && pct < 50 ? ' style="color:#fb923c;font-weight:600"' : '';
+        return `<span class="${clase}"${color}>⛽ Corporación ${p}: ${fmt(v.litros)} / ${fmt(v.max)} L (${pct} %)</span>` +
+          (pct < 25 ? ' <span class="lth-dim">→ rellénalo en Edificios de la corporación</span>' : '');
+      }).join('<br>');
+    } catch (e) { caja.innerHTML = '<span class="lth-dim">⛽ No pude leer el combustible de la corporación</span>'; console.error('[LTH]', e); }
+  }
+
+  // ===== Arranque =====
+  try {
+    if (continuarTrasVenta()) return;
+    panel(); // siempre visible, para tener a mano «⚙ Ajustes»
+    if (pagina === 'contracts' || pagina === 'utilities') guardarContratos();
+    avisosContratos();
+    if (pagina !== 'employees') avisoJubilaciones();
+    panelCombustibleCorp();
+    if (pagina === 'garage_truck') mejorarFicha('truck');
+    else if (pagina === 'garage_trailer') mejorarFicha('trailer');
+    else if (pagina === 'trips' || pagina === 'trips_all' || pagina === 'concernfreights') {
+      mejorarViajes();
+      new MutationObserver(() => mejorarViajes()).observe(document.body, { childList: true, subtree: true });
+      selectorModo();
+      if (pagina === 'trips') balanceViajes();
+      boton('Copiar viajes (CSV)', exportarViajes);
+      if (pagina === 'trips_all') resumenPorTipo();
+    } else if (pagina === 'warehouse') {
+      mejorarAlmacen();
+      cronoPanel();
+    } else if (pagina === 'freight') {
+      mejorarCarga();
+      if (store.get('crono', null)) cronoPanel();
+    } else if (pagina === 'fuelstation') {
+      mejorarEstacion();
+    } else if (pagina === 'properties') {
+      costeAmpliar();
+    } else if (pagina === 'employees_upgrade') {
+      mejorarLicencias();
+    } else if (pagina === 'employees') {
+      mejorarEmpleados();
+      boton(`Licencias: ir al primer camionero sin ${CFG.licenciaObjetivo}`, async (b) => {
+        store.set('licencias.cola', null);
+        b.textContent = 'Buscando…';
+        await irSiguienteCamionero(null, b);
+      });
+    } else if (pagina === 'contracts' || pagina === 'utilities') {
+      marcarOfertas();
+    } else if (pagina === 'truckstore') {
+      mejorarTienda('buytruck', 'compraCabina', 'cabina');
+    } else if (pagina === 'trailerstore') {
+      mejorarTienda('buytrailer', 'compraRemolque', 'remolque');
+    } else if (pagina === 'garage') {
+      marcarNeumaticosGaraje();
+      boton('Exportar flota (CSV)', exportarFlota);
+      boton('Montar accesorios: ir al primero que le falte', async (b) => {
+        b.textContent = 'Buscando…';
+        store.set('ids.truck', null); // relee la lista por si has comprado camiones
+        const s = await siguienteConFalta(null);
+        if (s) location.href = `index.php?a=garage_truck&t=${s}`;
+        else b.textContent = 'Todos tienen los accesorios ✓';
+      });
+      avisoRenovacion();
+    } else if (pagina === 'employees_transfer') {
+      mejorarTraslado();
+    } else if (pagina === 'employees_select') {
+      apuntarEdad(document, new URLSearchParams(location.search).get('e'));
+    } else if (pagina === 'home') {
+      registrarInicio();
+      panelFijos();
+    } else if (pagina === 'finance') {
+      panelFijos();
+    }
+  } catch (e) {
+    console.error('[LTH]', e);
+  }
+})();
