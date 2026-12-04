@@ -27,6 +27,7 @@ Tampermonkey comprueba cada día si hay versión nueva y la instala sola. Para f
 | Estación de servicio | Repostar con una tecla, camión a camión |
 | Garaje y fichas | Montar accesorios y vender en serie, neumáticos por camión, aviso de renovación |
 | Concesionarios | Comprar el mismo modelo con Espacio |
+| Tienda general | Neumáticos de temporada: Espacio compra juegos hasta tener uno por camión (el Garaje los cambia todos de una vez) |
 | Empleados | Enfermos y parados por colores, traslados con Espacio, licencias en serie, jubilaciones |
 | Contratos y servicios | Mejor oferta por unidad y hora, selección que se mantiene, avisos de caducidad (técnicos) |
 | Inicio / Finanzas | Patrimonio de los últimos días, gastos fijos al día y beneficio real |

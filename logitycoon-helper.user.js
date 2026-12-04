@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.33
+// @version      0.34
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -1025,6 +1025,11 @@
     const esCamion = tipo === 'truck';
     const falta = esCamion ? faltaAccesorio(document) : { nav: false, lock: false };
     if (esCamion) marcarCompleto(actual, !falta.nav && !falta.lock);
+    if (esCamion) {
+      const pct = num((document.body.innerHTML.match(/ProgressBar\('tirecondition',\s*0,\s*100,\s*([\d.]+)/) || [])[1]);
+      const id = (document.body.textContent.replace(/\s+/g, ' ').match(/Camión ([\d.]+)/) || [])[1];
+      if (id && isFinite(pct)) store.set('neumaticos', { ...store.get('neumaticos', {}), [id]: { pct: Math.round(pct), t: Date.now() } });
+    }
     const temporada = store.get('temporada', '');
     const neum = (document.body.innerText.match(/Neumáticos:\s*\n?\s*([^\n]+)/) || [])[1] || '';
     const avisoNeum = esCamion && ((temporada === 'Invierno' && !/invierno/i.test(neum)) || (temporada === 'Verano' && !/verano/i.test(neum)));
@@ -1726,6 +1731,7 @@
     employees_upgrade: [['Espacio', 'Subir la licencia hasta el objetivo y pasar al siguiente camionero'], ['N', 'Siguiente camionero']],
     contracts: [['↑ ↓', 'Cambiar de oferta'], ['Espacio / Enter', 'Aceptar la oferta marcada (se queda marcada)']],
     utilities: [['↑ ↓', 'Cambiar de oferta'], ['Espacio / Enter', 'Aceptar la oferta marcada (se queda marcada)']],
+    shopcompany: [['Espacio', 'Comprar un juego de neumáticos (hasta tener uno por camión)'], ['I / V', 'Elegir invierno o verano']],
     concernoilrefineries_fill: [['Espacio', 'Rellenar de crudo la refinería marcada y pasar a la siguiente'], ['S', 'Saltar esta refinería']],
     concernoilrefineries_transportinfo: [['Espacio', 'Transportar al destino marcado y volver a Refinerías']],
   };
@@ -2116,6 +2122,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.34': 'Neumáticos de temporada: en la Tienda general, Espacio compra juegos hasta tener uno por camión; en el Garaje, se señala el botón que los cambia todos.',
     '0.33': 'Refinerías: el hueco de cada estación cuenta el combustible que ya va de camino (también el que envían otros de la corporación).',
     '0.32': 'Aviso en el panel si el juego cambia una página y el script ya no la entiende; estas novedades tras cada actualización.',
     '0.31': 'Rellenar refinerías de crudo con Espacio (S salta), con precio máximo opcional en Ajustes.',
@@ -2130,6 +2137,73 @@
     const caja = nota(`<b>🆕 Actualizado a v${v}</b>` + (NOVEDADES[v] ? `<br>${NOVEDADES[v]}` : '') +
       '<br><span class="lth-dim">Historial completo en el repositorio de GitHub</span>');
     boton('Entendido', (b) => { store.set('versionVista', v); caja.remove(); b.remove(); }).classList.add('lth-sec');
+  }
+
+
+  // ===== 18. Cambio de neumáticos de temporada =====
+  // Los juegos se compran de uno en uno en la Tienda general; luego el Garaje cambia TODA la flota de una vez
+  // («Neumáticos de invierno/verano»), montando los juegos que haya en el almacén.
+  const SIGUIENTE_TEMP = { Primavera: 'Verano', Verano: 'Otoño', Otoño: 'Invierno', Invierno: 'Primavera' };
+  // Qué juego toca: el de la estación actual si es invierno o verano; en otoño, invierno; en primavera, verano
+  function tipoNeumaticoQueToca() {
+    const t = store.get('temporada', '');
+    if (t === 'Invierno' || t === 'Otoño') return 'invierno';
+    if (t === 'Verano' || t === 'Primavera') return 'verano';
+    return store.get('neumaticoElegido', 'invierno');
+  }
+  function mejorarTiendaNeumaticos() {
+    const cajaDe = (tipo) => [...document.querySelectorAll('button, a')].filter((b) => /Comprar/.test(b.textContent)).map((b) => {
+      let c = b;
+      for (let i = 0; i < 5 && c.parentElement; i++) { c = c.parentElement; if (/Neumáticos de (invierno|verano)/.test(c.textContent)) break; }
+      return { b, c };
+    }).find((x) => new RegExp(`Neumáticos de ${tipo} \\(1 Juego\\)`).test(x.c.textContent) && !new RegExp(`Neumáticos de ${tipo === 'invierno' ? 'verano' : 'invierno'} \\(1 Juego\\)`).test(x.c.textContent));
+    let tipo = store.get('neumaticoElegido', null) || tipoNeumaticoQueToca();
+    const camiones = store.get('nCamiones', 0) || leerCamionesGaraje(document).length;
+    const comprados = { n: 0 };
+    const info = nota('');
+    const tienes = () => num((cajaDe(tipo)?.c.textContent.match(/Tienes: (\d+)/) || [])[1]);
+    const pintar = () => {
+      const x = cajaDe(tipo);
+      document.querySelectorAll('.lth-neu-sel').forEach((e) => { e.style.outline = ''; e.classList.remove('lth-neu-sel'); });
+      if (x) { x.c.classList.add('lth-neu-sel'); x.c.style.outline = '3px solid #3b82f6'; }
+      const t = tienes() + 0;
+      const objetivo = camiones || 0;
+      const faltan = objetivo ? Math.max(0, objetivo - (isFinite(t) ? t : comprados.n)) : null;
+      const temp = store.get('temporada', '');
+      info.innerHTML = `🛞 Neumáticos de <b>${tipo}</b>` + (temp ? ` <span class="lth-dim">(ahora ${temp}, luego ${SIGUIENTE_TEMP[temp]})</span>` : '') +
+        `<br>Tienes ${isFinite(t) ? t : '?'}${objetivo ? ` de ${objetivo} (uno por camión)` : ''} · comprados ahora: ${comprados.n}` +
+        (faltan === 0 ? '<br><span class="lth-ok">Ya tienes uno para cada camión ✓</span> → Garaje: «Neumáticos de ' + tipo + '» los cambia todos'
+          : `<br><b>Espacio</b>: comprar un juego (2.000 €)${faltan ? ` · faltan ${faltan}` : ''} · <b>I</b>/<b>V</b>: invierno/verano`);
+    };
+    document.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
+      const k = e.key.toLowerCase();
+      if (k === 'i' || k === 'v') { tipo = k === 'i' ? 'invierno' : 'verano'; store.set('neumaticoElegido', tipo); pintar(); return; }
+      if (e.code !== 'Space') return;
+      e.preventDefault();
+      const t = tienes();
+      if (camiones && isFinite(t) && t >= camiones) { pintar(); return; } // ya hay uno por camión
+      const x = cajaDe(tipo);
+      if (!x || x.b.disabled) return;
+      x.b.click();
+      comprados.n++;
+      setTimeout(pintar, 600);
+    });
+    new MutationObserver(() => { if (!info.dataset.pintando) { info.dataset.pintando = '1'; setTimeout(() => { pintar(); delete info.dataset.pintando; }, 50); } })
+      .observe(document.querySelector('.page-content') || document.body, { childList: true, subtree: true, characterData: true });
+    boton('Ir al Garaje para cambiarlos todos', () => { location.href = 'index.php?a=garage'; }).classList.add('lth-sec');
+    pintar();
+  }
+  // En el Garaje: señalar el botón que cambia toda la flota y cuántos camiones van mal
+  function neumaticosGaraje() {
+    const tipo = tipoNeumaticoQueToca();
+    const enlace = [...document.querySelectorAll('a')].find((a) => a.textContent.trim() === `Neumáticos de ${tipo}`);
+    if (enlace) { enlace.style.outline = '2px solid #3b82f6'; enlace.style.fontWeight = '700'; }
+    const vistos = store.get('neumaticos', {});
+    const gastados = Object.values(vistos).filter((v) => v.pct < 20).length;
+    nota(`🛞 Toca neumáticos de <b>${tipo}</b>` + (gastados ? ` · <span class="lth-mal">${gastados} camión(es) con neumáticos bajo el 20 %</span>` : '') +
+      `<br><span class="lth-dim">Compra un juego por camión en la Tienda general (Espacio) y luego «Opciones → Neumáticos de ${tipo}» aquí los cambia todos</span>`);
+    boton(`Comprar neumáticos de ${tipo}`, () => { store.set('neumaticoElegido', tipo); location.href = 'index.php?a=shopcompany'; }).classList.add('lth-sec');
   }
 
   // ===== Arranque =====
@@ -2179,6 +2253,7 @@
       mejorarTienda('buytrailer', 'compraRemolque', 'remolque');
     } else if (pagina === 'garage') {
       marcarNeumaticosGaraje();
+      neumaticosGaraje();
       boton('Exportar flota (CSV)', exportarFlota);
       boton('Montar accesorios: ir al primero que le falte', async (b) => {
         b.textContent = 'Buscando…';
@@ -2192,6 +2267,8 @@
       mejorarRefinerias();
     } else if (pagina === 'concernbuildings' && /concernfuelstations/.test(location.search)) {
       mejorarEstacionesCorp();
+    } else if (pagina === 'shopcompany') {
+      mejorarTiendaNeumaticos();
     } else if (pagina === 'concernoilrefineries_fill') {
       mejorarRellenarRefinerias();
     } else if (pagina === 'concernoilrefineries_transportinfo') {
