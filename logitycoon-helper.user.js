@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.32
+// @version      0.33
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -333,7 +333,7 @@
       const falta = RITMO_MS - (Date.now() - store.get('ultimaLectura', 0));
       if (falta > 0) await new Promise((ok) => setTimeout(ok, Math.min(falta, RITMO_MS)));
       store.set('ultimaLectura', Date.now());
-      const html = await fetch(url, { credentials: 'same-origin' }).then((r) => r.text());
+      const html = await fetch(url, { credentials: 'same-origin', cache: 'no-store' }).then((r) => r.text());
       return new DOMParser().parseFromString(html, 'text/html');
     });
     colaLecturas = turno.catch(() => {});
@@ -1842,8 +1842,13 @@
     if (!tb) return out;
     [...tb.rows].slice(1).forEach((r) => {
       const pais = r.cells[0]?.textContent.trim();
-      const m = (r.cells[1]?.innerHTML || '').match(/ProgressBar\('[^']+',\s*0,\s*(\d+),\s*([\d.]+)/);
-      if (pais && m) out[pais] = { max: +m[1], litros: Math.round(+m[2]) };
+      // «ProgressBar('fuel7', 0, máximo, en depósito, contando lo que va de camino)»
+      const m = (r.cells[1]?.innerHTML || '').match(/ProgressBar\('[^']+',\s*0,\s*(\d+),\s*([\d.]+)(?:,\s*([\d.]+))?/);
+      if (pais && m) {
+        const litros = Math.round(+m[2]);
+        const total = m[3] != null ? Math.round(+m[3]) : litros;
+        out[pais] = { max: +m[1], litros, enCamino: Math.max(0, total - litros), hueco: +m[1] - total };
+      }
     });
     return out;
   }
@@ -1884,29 +1889,12 @@
   // crudo y combustible listo («ProgressBar('x', 0, máximo, litros, …)»). Lo que hay se transporta entero.
   const URL_REFINERIAS = 'index.php?a=concernbuildings&t=concernoilrefineries';
   const barras = (html) => [...html.matchAll(/ProgressBar\('[^']+',\s*0,\s*(\d+),\s*([\d.]+)/g)].map((m) => ({ max: +m[1], litros: Math.round(+m[2]) }));
-  // Cargas de combustible en camino (Visión de conjunto): «España España 6.000 L 01:53:57»
-  function leerCombustibleEnCamino(doc) {
-    const enCamino = {};
-    const tb = [...doc.querySelectorAll('table')].find((t) => /Salida/.test(t.rows[0]?.textContent || '') && /Cantidad/.test(t.rows[0]?.textContent || ''));
-    if (!tb) return enCamino;
-    [...tb.rows].slice(1).forEach((r) => {
-      const c = [...r.cells].map((x) => x.textContent.replace(/\s+/g, ' ').trim());
-      const litros = num((c[2] || '').replace(/ L$/, ''));
-      if (c[1] && isFinite(litros)) enCamino[c[1]] = (enCamino[c[1]] || 0) + litros;
-    });
-    return enCamino;
-  }
   // Estado de todas las estaciones: litros, máximo, en camino y hueco real (2 lecturas)
   async function estadoEstaciones() {
     const est = pagina === 'concernbuildings' && /concernfuelstations/.test(location.search)
       ? document : await cargarDoc('index.php?a=concernbuildings&t=concernfuelstations');
-    const vision = await cargarDoc('index.php?a=concernbuildings');
+    // La barra de cada estación ya trae lo que va de camino (de cualquier miembro de la corporación)
     const paises = leerCombustibleCorp(est);
-    const enCamino = leerCombustibleEnCamino(vision);
-    Object.entries(paises).forEach(([p, v]) => {
-      v.enCamino = enCamino[p] || 0;
-      v.hueco = v.max - v.litros - v.enCamino;
-    });
     store.set('corpFuel', { t: Date.now(), paises });
     return paises;
   }
@@ -2128,6 +2116,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.33': 'Refinerías: el hueco de cada estación cuenta el combustible que ya va de camino (también el que envían otros de la corporación).',
     '0.32': 'Aviso en el panel si el juego cambia una página y el script ya no la entiende; estas novedades tras cada actualización.',
     '0.31': 'Rellenar refinerías de crudo con Espacio (S salta), con precio máximo opcional en Ajustes.',
     '0.30': 'Transporte de combustible: velocidad como ajuste (inmediata) y siempre a la estación de su propio país.',
