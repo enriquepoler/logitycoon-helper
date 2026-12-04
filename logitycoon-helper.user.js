@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.30
+// @version      0.31
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -69,6 +69,7 @@
     paisesCombustible: 'España',  // países cuyo depósito de la corporación se vigila (separados por comas)
     transporteCombustible: 'inmediata', // refinería → estación: 'defecto' (3 h), 'rapida' (45 min) o 'inmediata'
     refineriaOtroPais: false,     // si su estación está llena, ¿proponer llevarlo a otro país (+2.700 €)?
+    crudoMaxEurL: 0,              // Rellenar refinerías: saltar países con el crudo por encima de este precio (0 = sin límite)
     costeRenovarExtra: 0,         // € que vale tu tiempo por renovar cada camión
   };
   const CAMPOS_AJUSTES = [
@@ -89,6 +90,7 @@
     ['paisesCombustible', 'Países a vigilar del combustible de la corporación (separados por comas)', 'text'],
     ['transporteCombustible', 'Velocidad al transportar combustible de refinería a estación', 'select', ['inmediata', 'rapida', 'defecto']],
     ['refineriaOtroPais', 'Refinerías: incluir llevarlo a otro país si su estación está llena (+2.700 €)', 'check'],
+    ['crudoMaxEurL', 'Rellenar refinerías: precio máximo del crudo en €/L (0 = sin límite)', 'number'],
     ['costeRenovarExtra', 'Valor de tu tiempo por renovar cada camión (€)', 'number'],
   ];
   const AJ = { ...AJUSTES_DEFECTO, ...store.get('ajustes', {}) };
@@ -1723,6 +1725,8 @@
     employees_upgrade: [['Espacio', 'Subir la licencia hasta el objetivo y pasar al siguiente camionero'], ['N', 'Siguiente camionero']],
     contracts: [['↑ ↓', 'Cambiar de oferta'], ['Espacio / Enter', 'Aceptar la oferta marcada (se queda marcada)']],
     utilities: [['↑ ↓', 'Cambiar de oferta'], ['Espacio / Enter', 'Aceptar la oferta marcada (se queda marcada)']],
+    concernoilrefineries_fill: [['Espacio', 'Rellenar de crudo la refinería marcada y pasar a la siguiente'], ['S', 'Saltar esta refinería']],
+    concernoilrefineries_transportinfo: [['Espacio', 'Transportar al destino marcado y volver a Refinerías']],
   };
   const ATAJOS_SIEMPRE = [['H', 'Plegar / desplegar el panel'], ['?', 'Esta chuleta'], ['Esc', 'Cerrar la chuleta']];
   function chuleta() {
@@ -2029,6 +2033,59 @@
     return true;
   }
 
+
+  // ===== 15. Rellenar refinerías de crudo: Espacio rellena la siguiente, como en la estación de servicio =====
+  function mejorarRellenarRefinerias() {
+    const hechos = new Set(); // rellenadas en esta visita
+    const saltadas = new Set();
+    const leer = () => {
+      const tb = [...document.querySelectorAll('table')].find((t) => /Coste/.test(t.rows[0]?.textContent || ''));
+      return [...(tb?.rows || [])].slice(1).map((r) => {
+        const c = [...r.cells].map((x) => x.textContent.replace(/\s+/g, ' ').trim());
+        const b = [...r.querySelectorAll('button')].find((x) => /Rellenar/.test(x.textContent));
+        const [crudo] = barras(r.innerHTML);
+        return { r, b, pais: c[0], precio: num((c[2] || '').match(/([\d.,]+) ?\/L/)?.[1]), coste: num((c[3] || '').replace('€', '')), crudo };
+      }).filter((f) => f.pais && f.b);
+    };
+    const caro = (f) => CFG.crudoMaxEurL > 0 && f.precio > CFG.crudoMaxEurL;
+    const pendientes = (fs) => fs.filter((f) => !f.b.disabled && f.coste > 0 && !hechos.has(f.pais) && !saltadas.has(f.pais) && !caro(f));
+    const info = nota('');
+    let pintando = false;
+    function pintar(desplazar) {
+      pintando = true;
+      const fs = leer();
+      const pend = pendientes(fs);
+      fs.forEach((f) => {
+        const fondo = hechos.has(f.pais) || f.b.disabled ? 'rgb(229, 231, 235)' : caro(f) ? 'rgb(254, 226, 226)' : f.coste > 0 ? '' : 'rgb(229, 231, 235)';
+        if (f.r.style.backgroundColor !== fondo) f.r.style.backgroundColor = fondo;
+        f.r.style.outline = '';
+      });
+      const sig = pend[0];
+      if (sig) { sig.r.style.outline = '3px solid #3b82f6'; sig.r.style.outlineOffset = '-3px'; if (desplazar) sig.r.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
+      const total = pend.reduce((a, f) => a + f.coste, 0);
+      info.innerHTML = pend.length
+        ? `<b>${pend.length}</b> refinería(s) por rellenar · ${fmt(total)} €<br>Siguiente: <b>${sig.pais}</b> ${fmt(sig.coste)} € (${String(sig.precio).replace('.', ',')} €/L)` +
+          '<br><b>Espacio</b>: rellenar y pasar a la siguiente · <b>S</b>: saltar'
+        : '<span class="lth-ok">Todas las refinerías llenas ✓</span>' + (saltadas.size ? ` <span class="lth-dim">(${saltadas.size} saltada/s)</span>` : '');
+      if (CFG.crudoMaxEurL > 0) info.innerHTML += `<br><span class="lth-dim">Se saltan las que pasan de ${CFG.crudoMaxEurL} €/L (en rojo)</span>`;
+      setTimeout(() => { pintando = false; }, 0);
+    }
+    document.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
+      const sig = pendientes(leer())[0];
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (!sig) return;
+        hechos.add(sig.pais);
+        sig.b.click();
+        pintar(true);
+      } else if (e.key.toLowerCase() === 's' && sig) { e.preventDefault(); saltadas.add(sig.pais); pintar(true); }
+    });
+    // El juego redibuja la fila al rellenar: se vuelve a pintar
+    new MutationObserver(() => { if (!pintando) pintar(false); }).observe(document.body, { childList: true, subtree: true });
+    pintar(true);
+  }
+
   // ===== Arranque =====
   try {
     if (continuarTrasVenta()) return;
@@ -2087,6 +2144,8 @@
       mejorarRefinerias();
     } else if (pagina === 'concernbuildings' && /concernfuelstations/.test(location.search)) {
       mejorarEstacionesCorp();
+    } else if (pagina === 'concernoilrefineries_fill') {
+      mejorarRellenarRefinerias();
     } else if (pagina === 'concernoilrefineries_transportinfo') {
       mejorarTransporteCombustible();
     } else if (pagina === 'employees_transfer') {
