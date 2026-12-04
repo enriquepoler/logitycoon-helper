@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.31
+// @version      0.32
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -665,6 +665,7 @@
         const d = await cargarDoc(`index.php?a=freight&n=${c.n}`);
         const m = d.body.textContent.replace(/\s+/g, ' ').match(/Beneficio bruto € ?([\d.]+)/);
         if (m) pagos[r] = num(m[1]);
+        else fallo('el pago de las cargas (Beneficio bruto)');
       } catch (e) { /* se reintenta en la próxima visita */ }
       store.set('pagosRuta', pagos);
       pintar(rutas.length - rutas.indexOf(r) - 1);
@@ -2086,10 +2087,68 @@
     pintar(true);
   }
 
+
+  // ===== 16. Avisos de lectura: si el juego cambia una página y el script ya no la entiende, se dice =====
+  const fallosVistos = new Set();
+  function fallo(que, detalle) {
+    if (fallosVistos.has(que)) return;
+    fallosVistos.add(que);
+    console.warn('[LTH] No pude leer:', que, detalle || '');
+    let caja = document.getElementById('lth-fallos');
+    if (!caja) { caja = nota(''); caja.id = 'lth-fallos'; }
+    caja.innerHTML = `<span class="lth-mal">⚠ No pude leer ${[...fallosVistos].join(', ')}</span>` +
+      `<br><span class="lth-dim">Puede que el juego haya cambiado esta página: los datos de aquí pueden no ser fiables. Avísame (detalle en la consola, F12).</span>`;
+  }
+  // Comprobaciones por página, un poco después de cargar: lo que el juego muestra frente a lo que el script entendió
+  function comprobarPagina() {
+    const texto = document.body.textContent;
+    const hay = (sel) => document.querySelector(sel);
+    if (['trips', 'trips_all', 'concernfreights'].includes(pagina)) {
+      const conRadios = [...document.querySelectorAll('table')].some((t) => t.querySelector('input[type=radio], input[type=checkbox]'));
+      if (conRadios && !hay('table[data-lth]')) fallo('la tabla de viajes (pago y distancia)');
+    } else if (pagina === 'warehouse') {
+      if (/#\d+/.test(texto) && /Carga|Estado/.test(texto) && !leerCargas(document).length && hay('table tr[onclick]')) fallo('las cargas del almacén');
+    } else if (pagina === 'freight') {
+      if (!/Carga #\d+ \S+/.test(texto.replace(/\s+/g, ' '))) fallo('el estado de la carga');
+      else if (!/Beneficio bruto/.test(texto)) fallo('el pago de la carga (Beneficio bruto)');
+    } else if (pagina === 'garage') {
+      if (hay('[onclick*="garage_truck"], a[href*="garage_truck"]') && !leerCamionesGaraje(document).length) fallo('los camiones del garaje');
+    } else if (pagina === 'employees') {
+      if (hay('table') && /Camionero/.test(texto) && !leerPersonal(document).length) fallo('la lista de empleados');
+    } else if (pagina === 'contracts' || pagina === 'utilities') {
+      if (hay('form input[type=radio][name="id"]') && !hay('.lth-ratio')) fallo('las ofertas (precio por unidad y hora)');
+    } else if (pagina === 'fuelstation') {
+      if (!/No tienes camiones que necesiten repostar/.test(texto) && /Repostar|Corporación/.test(texto) && !/ProgressBar\(/.test(document.body.innerHTML)) fallo('el combustible de los camiones');
+    } else if (pagina === 'home') {
+      if (!isFinite(num((texto.replace(/\s+/g, ' ').match(/€ ?([\d.]+) Cuenta de pago/) || [])[1]))) fallo('el dinero de Inicio (historial)');
+    } else if (pagina === 'employees_select') {
+      if (!/Edad: \d+ años/.test(texto.replace(/\s+/g, ' '))) fallo('la edad del empleado');
+    }
+  }
+
+  // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
+  const NOVEDADES = {
+    '0.32': 'Aviso en el panel si el juego cambia una página y el script ya no la entiende; estas novedades tras cada actualización.',
+    '0.31': 'Rellenar refinerías de crudo con Espacio (S salta), con precio máximo opcional en Ajustes.',
+    '0.30': 'Transporte de combustible: velocidad como ajuste (inmediata) y siempre a la estación de su propio país.',
+    '0.29': 'Refinerías → estaciones de la corporación con Espacio; hueco libre de cada estación.',
+  };
+  function mostrarNovedades() {
+    const v = (typeof GM_info !== 'undefined' && GM_info.script?.version) || '';
+    const vista = store.get('versionVista', null);
+    if (!v || vista === v) return;
+    if (vista === null) { store.set('versionVista', v); return; } // primera instalación: nada que contar
+    const caja = nota(`<b>🆕 Actualizado a v${v}</b>` + (NOVEDADES[v] ? `<br>${NOVEDADES[v]}` : '') +
+      '<br><span class="lth-dim">Historial completo en el repositorio de GitHub</span>');
+    boton('Entendido', (b) => { store.set('versionVista', v); caja.remove(); b.remove(); }).classList.add('lth-sec');
+  }
+
   // ===== Arranque =====
   try {
     if (continuarTrasVenta()) return;
     panel(); // siempre visible, para tener a mano «⚙ Ajustes»
+    mostrarNovedades();
+    setTimeout(() => { try { comprobarPagina(); } catch (e) { fallo('esta página', e); } }, 2500);
     if (pagina === 'contracts' || pagina === 'utilities') guardarContratos();
     if (volverARefinerias()) return;
     avisosContratos();
@@ -2160,5 +2219,6 @@
     }
   } catch (e) {
     console.error('[LTH]', e);
+    try { fallo('esta página (error del script)', e); } catch (e2) { /* sin panel */ }
   }
 })();
