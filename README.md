@@ -30,6 +30,7 @@ Tampermonkey comprueba cada día si hay versión nueva y la instala sola. Para f
 | Empleados | Enfermos y parados por colores, traslados con Espacio, licencias en serie, jubilaciones |
 | Contratos y servicios | Mejor oferta por unidad y hora, selección que se mantiene, avisos de caducidad (técnicos) |
 | Inicio / Finanzas | Patrimonio de los últimos días, gastos fijos al día y beneficio real |
-| Todas | Combustible de la corporación en los países vigilados |
+| Estación de servicio | Combustible de la corporación en los países vigilados |
+| Edificios de la corporación | Refinerías: a qué estación puede ir el combustible de cada una (verde: la suya, gratis) y Espacio para transportar en serie; estaciones: hueco libre contando lo que va en camino |
 
 El script lee páginas del juego en segundo plano solo cuando hace falta, en fila y despacio, para no provocar la pantalla de espera del juego.

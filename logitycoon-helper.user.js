@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.28
+// @version      0.29
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -1869,14 +1869,152 @@
     } catch (e) { caja.innerHTML = '<span class="lth-dim">⛽ No pude leer el combustible de la corporación</span>'; console.error('[LTH]', e); }
   }
 
+
+  // ===== 14. Rellenar las estaciones de la corporación desde las refinerías =====
+  // Refinerías (Edificios de la corporación → Refinerías de petróleo): cada fila trae dos barras,
+  // crudo y combustible listo («ProgressBar('x', 0, máximo, litros, …)»). Lo que hay se transporta entero.
+  const URL_REFINERIAS = 'index.php?a=concernbuildings&t=concernoilrefineries';
+  const barras = (html) => [...html.matchAll(/ProgressBar\('[^']+',\s*0,\s*(\d+),\s*([\d.]+)/g)].map((m) => ({ max: +m[1], litros: Math.round(+m[2]) }));
+  // Cargas de combustible en camino (Visión de conjunto): «España España 6.000 L 01:53:57»
+  function leerCombustibleEnCamino(doc) {
+    const enCamino = {};
+    const tb = [...doc.querySelectorAll('table')].find((t) => /Salida/.test(t.rows[0]?.textContent || '') && /Cantidad/.test(t.rows[0]?.textContent || ''));
+    if (!tb) return enCamino;
+    [...tb.rows].slice(1).forEach((r) => {
+      const c = [...r.cells].map((x) => x.textContent.replace(/\s+/g, ' ').trim());
+      const litros = num((c[2] || '').replace(/ L$/, ''));
+      if (c[1] && isFinite(litros)) enCamino[c[1]] = (enCamino[c[1]] || 0) + litros;
+    });
+    return enCamino;
+  }
+  // Estado de todas las estaciones: litros, máximo, en camino y hueco real (2 lecturas)
+  async function estadoEstaciones() {
+    const est = pagina === 'concernbuildings' && /concernfuelstations/.test(location.search)
+      ? document : await cargarDoc('index.php?a=concernbuildings&t=concernfuelstations');
+    const vision = await cargarDoc('index.php?a=concernbuildings');
+    const paises = leerCombustibleCorp(est);
+    const enCamino = leerCombustibleEnCamino(vision);
+    Object.entries(paises).forEach(([p, v]) => {
+      v.enCamino = enCamino[p] || 0;
+      v.hueco = v.max - v.litros - v.enCamino;
+    });
+    store.set('corpFuel', { t: Date.now(), paises });
+    return paises;
+  }
+  const pctTxt = (v) => `${Math.round(((v.litros + v.enCamino) / v.max) * 100)} %`;
+  // Pestaña Refinerías: a dónde puede ir el combustible de cada una, y Espacio = transportar la siguiente
+  async function mejorarRefinerias() {
+    const caja = nota('Refinerías: leyendo estaciones…');
+    try {
+      const estaciones = await estadoEstaciones();
+      const tb = [...document.querySelectorAll('table')].find((t) => /Petróleo crudo/.test(t.textContent));
+      if (!tb) { caja.textContent = 'No encontré la tabla de refinerías'; return; }
+      const filas = [...tb.rows].slice(1).map((r) => {
+        const pais = (r.cells[0]?.textContent.replace(/\s+/g, ' ').trim().match(/^(.+?)\s*\(/) || [])[1]?.trim();
+        const [crudo, fuel] = barras(r.innerHTML);
+        const boton = [...r.querySelectorAll('button')].find((b) => /Transportar/.test(b.textContent));
+        return { r, pais, crudo, fuel, boton };
+      }).filter((f) => f.pais && f.fuel);
+      const conHueco = (l) => Object.entries(estaciones).filter(([, v]) => v.hueco >= l).sort((a, b) => b[1].hueco - a[1].hueco);
+      const listas = [];
+      filas.forEach((f) => {
+        const propia = estaciones[f.pais];
+        let txt, color, destino = null;
+        if (f.fuel.litros < f.fuel.max) { txt = `procesando (${fmt(f.fuel.litros)} / ${fmt(f.fuel.max)} L)`; color = '#9ca3af'; }
+        else if (propia && propia.hueco >= f.fuel.litros) { txt = `→ su estación (${pctTxt(propia)}), gratis`; color = '#16a34a'; destino = f.pais; }
+        else {
+          const otra = conHueco(f.fuel.litros)[0];
+          if (otra) { txt = `su estación llena · → ${otra[0]} (${pctTxt(otra[1])}) +2.700 €`; color = '#ea580c'; destino = otra[0]; }
+          else { txt = 'todas las estaciones llenas'; color = '#9ca3af'; }
+        }
+        let et = f.r.querySelector('.lth-ref');
+        if (!et) { et = document.createElement('div'); et.className = 'lth-ref'; f.r.cells[0].appendChild(et); }
+        et.style.cssText = `font-size:11px;font-weight:600;color:${color}`;
+        et.textContent = txt;
+        f.r.style.backgroundColor = color === '#16a34a' ? 'rgb(240, 253, 244)' : '';
+        if (destino && f.boton) listas.push({ ...f, destino, gratis: destino === f.pais });
+      });
+      // Primero las que van a su propia estación (gratis); dentro, las estaciones más vacías antes
+      listas.sort((a, b) => (b.gratis - a.gratis) || (estaciones[b.destino].hueco - estaciones[a.destino].hueco));
+      const bajas = Object.entries(estaciones).filter(([, v]) => (v.litros + v.enCamino) / v.max < 0.5)
+        .sort((a, b) => (a[1].litros + a[1].enCamino) / a[1].max - (b[1].litros + b[1].enCamino) / b[1].max);
+      caja.innerHTML = `<b>${listas.length}</b> refinería(s) con combustible para llevar` +
+        (listas.filter((x) => x.gratis).length ? ` · <span class="lth-ok">${listas.filter((x) => x.gratis).length} a su propia estación</span>` : '') +
+        (bajas.length ? `<br><span class="lth-dim">Estaciones por debajo del 50 %: ${bajas.slice(0, 6).map(([p, v]) => `${p} ${pctTxt(v)}`).join(', ')}${bajas.length > 6 ? '…' : ''}</span>` : '') +
+        (listas.length ? '<br><b>Espacio</b>: transportar la siguiente (verde primero)' : '');
+      store.set('refinerias.cola', listas.map((x) => ({ pais: x.pais, destino: x.destino })));
+      document.addEventListener('keydown', (e) => {
+        if (e.code !== 'Space' || e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
+        const sig = listas[0];
+        if (!sig) return;
+        e.preventDefault();
+        store.set('refinerias.destino', { origen: sig.pais, destino: sig.destino, t: Date.now() });
+        sig.boton.click();
+      });
+    } catch (e) { caja.textContent = 'No pude leer las estaciones (mira la consola)'; console.error('[LTH]', e); }
+  }
+  // Pestaña Estaciones de servicio: hueco libre de cada una, contando lo que va de camino
+  async function mejorarEstacionesCorp() {
+    const caja = nota('Estaciones: leyendo cargas en camino…');
+    try {
+      const estaciones = await estadoEstaciones();
+      const tb = [...document.querySelectorAll('table')].find((t) => /Combustible \(L\)/.test(t.textContent));
+      [...(tb?.rows || [])].slice(1).forEach((r) => {
+        const v = estaciones[r.cells[0]?.textContent.trim()];
+        if (!v) return;
+        let et = r.querySelector('.lth-est');
+        if (!et) { et = document.createElement('div'); et.className = 'lth-est'; r.cells[0].appendChild(et); }
+        const p = (v.litros + v.enCamino) / v.max;
+        et.style.cssText = `font-size:11px;font-weight:600;color:${p < 0.25 ? '#dc2626' : p < 0.5 ? '#ea580c' : '#6b7280'}`;
+        et.textContent = `${pctTxt(v)} · libre ${fmt(Math.max(0, v.hueco))} L` + (v.enCamino ? ` · ${fmt(v.enCamino)} L en camino` : '') +
+          (v.hueco >= 6000 ? ` · caben ${Math.floor(v.hueco / 6000)} carga(s)` : '');
+      });
+      const bajas = Object.values(estaciones).filter((v) => (v.litros + v.enCamino) / v.max < 0.5).length;
+      caja.innerHTML = `${bajas} estación(es) por debajo del 50 %` + '<br><span class="lth-dim">Las refinerías listas para llevarlas, en la pestaña Refinerías (Espacio)</span>';
+      boton('Ir a Refinerías', () => { location.href = URL_REFINERIAS; });
+    } catch (e) { caja.textContent = 'No pude leer las cargas en camino (mira la consola)'; console.error('[LTH]', e); }
+  }
+  // Pantalla de transporte: destino elegido (su estación o la que tenga hueco), tipo por defecto; Espacio = transportar
+  function mejorarTransporteCombustible() {
+    const f = document.getElementById('transportfuel');
+    if (!f) return;
+    const plan = store.get('refinerias.destino', null);
+    const opciones = [...f.querySelectorAll('input[name=transportcountry]')].map((i) => {
+      const t = (i.closest('label') || i.closest('tr') || i.parentElement).textContent.replace(/\s+/g, ' ').replace(/ ?new ProgressBar.*$/, '').trim();
+      return { i, pais: (t.match(/^(.+?)(?= \(Lleno\)| \+ €|$)/) || [])[1]?.trim(), lleno: /\(Lleno\)/.test(t) };
+    });
+    let elegido = plan && Date.now() - plan.t < 5 * 60 * 1000 && opciones.find((o) => o.pais === plan.destino && !o.lleno);
+    if (!elegido) elegido = opciones.find((o) => o.i.checked && !o.lleno) || opciones.find((o) => !o.lleno);
+    if (elegido) { elegido.i.checked = true; elegido.i.dispatchEvent(new Event('change', { bubbles: true })); }
+    const caja = nota(elegido ? `Destino: <b>${elegido.pais}</b>${elegido.i.checked && plan?.origen === elegido.pais ? ' (su estación, gratis)' : ''}` +
+      '<br><b>Espacio</b>: transportar y volver a Refinerías' : '<span class="lth-mal">Todas las estaciones están llenas</span>');
+    document.addEventListener('keydown', (e) => {
+      if (e.code !== 'Space' || e.repeat || /input|textarea|select/i.test(e.target.tagName) || !elegido) return;
+      e.preventDefault();
+      store.set('volverRefinerias', Date.now());
+      caja.innerHTML = 'Transportando…';
+      f.querySelector('button, [type=submit]')?.click();
+    });
+  }
+  // Tras transportar, de vuelta a Refinerías para seguir con Espacio
+  function volverARefinerias() {
+    const t = store.get('volverRefinerias', 0);
+    if (!t || Date.now() - t > 20000) return false;
+    store.set('volverRefinerias', 0);
+    if (/concernoilrefineries/.test(location.search) && pagina === 'concernbuildings') return false;
+    location.href = URL_REFINERIAS;
+    return true;
+  }
+
   // ===== Arranque =====
   try {
     if (continuarTrasVenta()) return;
     panel(); // siempre visible, para tener a mano «⚙ Ajustes»
     if (pagina === 'contracts' || pagina === 'utilities') guardarContratos();
+    if (volverARefinerias()) return;
     avisosContratos();
     if (pagina !== 'employees') avisoJubilaciones();
-    panelCombustibleCorp();
+    if (pagina === 'fuelstation') panelCombustibleCorp();
     if (pagina === 'garage_truck') mejorarFicha('truck');
     else if (pagina === 'garage_trailer') mejorarFicha('trailer');
     else if (pagina === 'trips' || pagina === 'trips_all' || pagina === 'concernfreights') {
@@ -1922,6 +2060,12 @@
         else b.textContent = 'Todos tienen los accesorios ✓';
       });
       avisoRenovacion();
+    } else if (pagina === 'concernbuildings' && /concernoilrefineries/.test(location.search)) {
+      mejorarRefinerias();
+    } else if (pagina === 'concernbuildings' && /concernfuelstations/.test(location.search)) {
+      mejorarEstacionesCorp();
+    } else if (pagina === 'concernoilrefineries_transportinfo') {
+      mejorarTransporteCombustible();
     } else if (pagina === 'employees_transfer') {
       mejorarTraslado();
     } else if (pagina === 'employees_select') {
