@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.29
+// @version      0.30
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -67,6 +67,8 @@
     kmPorDia: 2350,               // km por camión al día, para el aviso de renovación
     edadJubilacion: 65,           // edad a la que se jubilan los empleados (aviso de jubilaciones)
     paisesCombustible: 'España',  // países cuyo depósito de la corporación se vigila (separados por comas)
+    transporteCombustible: 'inmediata', // refinería → estación: 'defecto' (3 h), 'rapida' (45 min) o 'inmediata'
+    refineriaOtroPais: false,     // si su estación está llena, ¿proponer llevarlo a otro país (+2.700 €)?
     costeRenovarExtra: 0,         // € que vale tu tiempo por renovar cada camión
   };
   const CAMPOS_AJUSTES = [
@@ -85,6 +87,8 @@
     ['kmPorDia', 'Km por camión al día (aviso de renovación)', 'number'],
     ['edadJubilacion', 'Edad de jubilación de los empleados', 'number'],
     ['paisesCombustible', 'Países a vigilar del combustible de la corporación (separados por comas)', 'text'],
+    ['transporteCombustible', 'Velocidad al transportar combustible de refinería a estación', 'select', ['inmediata', 'rapida', 'defecto']],
+    ['refineriaOtroPais', 'Refinerías: incluir llevarlo a otro país si su estación está llena (+2.700 €)', 'check'],
     ['costeRenovarExtra', 'Valor de tu tiempo por renovar cada camión (€)', 'number'],
   ];
   const AJ = { ...AJUSTES_DEFECTO, ...store.get('ajustes', {}) };
@@ -1921,11 +1925,16 @@
         const propia = estaciones[f.pais];
         let txt, color, destino = null;
         if (f.fuel.litros < f.fuel.max) { txt = `procesando (${fmt(f.fuel.litros)} / ${fmt(f.fuel.max)} L)`; color = '#9ca3af'; }
-        else if (propia && propia.hueco >= f.fuel.litros) { txt = `→ su estación (${pctTxt(propia)}), gratis`; color = '#16a34a'; destino = f.pais; }
+        else if (propia && propia.hueco >= f.fuel.litros) { txt = `→ su estación (${pctTxt(propia)}, caben ${fmt(f.fuel.litros)} L)`; color = '#16a34a'; destino = f.pais; }
         else {
           const otra = conHueco(f.fuel.litros)[0];
-          if (otra) { txt = `su estación llena · → ${otra[0]} (${pctTxt(otra[1])}) +2.700 €`; color = '#ea580c'; destino = otra[0]; }
-          else { txt = 'todas las estaciones llenas'; color = '#9ca3af'; }
+          const falta = propia ? f.fuel.litros - Math.max(0, propia.hueco) : NaN;
+          txt = `su estación no tiene hueco${isFinite(falta) ? ` (le faltan ${fmt(falta)} L libres)` : ''}`;
+          color = '#9ca3af';
+          if (otra) {
+            txt += ` · podría ir a ${otra[0]} (+2.700 €)`;
+            if (CFG.refineriaOtroPais) { color = '#ea580c'; destino = otra[0]; }
+          }
         }
         let et = f.r.querySelector('.lth-ref');
         if (!et) { et = document.createElement('div'); et.className = 'lth-ref'; f.r.cells[0].appendChild(et); }
@@ -1943,6 +1952,7 @@
         (bajas.length ? `<br><span class="lth-dim">Estaciones por debajo del 50 %: ${bajas.slice(0, 6).map(([p, v]) => `${p} ${pctTxt(v)}`).join(', ')}${bajas.length > 6 ? '…' : ''}</span>` : '') +
         (listas.length ? '<br><b>Espacio</b>: transportar la siguiente (verde primero)' : '');
       store.set('refinerias.cola', listas.map((x) => ({ pais: x.pais, destino: x.destino })));
+      store.set('refinerias.litros', Object.fromEntries(filas.map((f) => [f.pais, f.fuel.max])));
       document.addEventListener('keydown', (e) => {
         if (e.code !== 'Space' || e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
         const sig = listas[0];
@@ -1967,7 +1977,11 @@
         const p = (v.litros + v.enCamino) / v.max;
         et.style.cssText = `font-size:11px;font-weight:600;color:${p < 0.25 ? '#dc2626' : p < 0.5 ? '#ea580c' : '#6b7280'}`;
         et.textContent = `${pctTxt(v)} · libre ${fmt(Math.max(0, v.hueco))} L` + (v.enCamino ? ` · ${fmt(v.enCamino)} L en camino` : '') +
-          (v.hueco >= 6000 ? ` · caben ${Math.floor(v.hueco / 6000)} carga(s)` : '');
+          (() => {
+            const carga = store.get('refinerias.litros', {})[r.cells[0]?.textContent.trim()];
+            if (!carga) return '';
+            return v.hueco >= carga ? ` · le cabe la carga de su refinería (${fmt(carga)} L)` : ` · no le cabe su refinería (${fmt(carga)} L)`;
+          })();
       });
       const bajas = Object.values(estaciones).filter((v) => (v.litros + v.enCamino) / v.max < 0.5).length;
       caja.innerHTML = `${bajas} estación(es) por debajo del 50 %` + '<br><span class="lth-dim">Las refinerías listas para llevarlas, en la pestaña Refinerías (Espacio)</span>';
@@ -1983,11 +1997,20 @@
       const t = (i.closest('label') || i.closest('tr') || i.parentElement).textContent.replace(/\s+/g, ' ').replace(/ ?new ProgressBar.*$/, '').trim();
       return { i, pais: (t.match(/^(.+?)(?= \(Lleno\)| \+ €|$)/) || [])[1]?.trim(), lleno: /\(Lleno\)/.test(t) };
     });
+    // Destino: el que se planeó en Refinerías; si no, su propio país (el que viene marcado) si cabe
     let elegido = plan && Date.now() - plan.t < 5 * 60 * 1000 && opciones.find((o) => o.pais === plan.destino && !o.lleno);
-    if (!elegido) elegido = opciones.find((o) => o.i.checked && !o.lleno) || opciones.find((o) => !o.lleno);
+    if (!elegido) elegido = opciones.find((o) => o.i.checked && !o.lleno) || (CFG.refineriaOtroPais ? opciones.find((o) => !o.lleno) : null);
     if (elegido) { elegido.i.checked = true; elegido.i.dispatchEvent(new Event('change', { bubbles: true })); }
-    const caja = nota(elegido ? `Destino: <b>${elegido.pais}</b>${elegido.i.checked && plan?.origen === elegido.pais ? ' (su estación, gratis)' : ''}` +
-      '<br><b>Espacio</b>: transportar y volver a Refinerías' : '<span class="lth-mal">Todas las estaciones están llenas</span>');
+    // Velocidad según Ajustes (por defecto, inmediata)
+    const PATRON_VEL = { defecto: /Defecto/i, rapida: /rápida|rapida/i, inmediata: /inmediata/i };
+    const vel = [...f.querySelectorAll('input[name=transporttype]')].find((i) =>
+      PATRON_VEL[CFG.transporteCombustible]?.test((i.closest('label') || i.closest('tr') || i.parentElement).textContent));
+    if (vel) { vel.checked = true; vel.dispatchEvent(new Event('change', { bubbles: true })); }
+    const velTxt = vel ? (vel.closest('label') || vel.closest('tr') || vel.parentElement).textContent.replace(/\s+/g, ' ').trim() : '';
+    const caja = nota(elegido ? `Destino: <b>${elegido.pais}</b>${plan?.origen === elegido.pais ? ' (su estación)' : ''}` +
+      (velTxt ? `<br><span class="lth-dim">${velTxt}</span>` : '') +
+      '<br><b>Espacio</b>: transportar y volver a Refinerías'
+      : '<span class="lth-mal">Su estación no tiene hueco</span>' + (CFG.refineriaOtroPais ? '' : '<br><span class="lth-dim">Elige otro país a mano si quieres (+2.700 €)</span>'));
     document.addEventListener('keydown', (e) => {
       if (e.code !== 'Space' || e.repeat || /input|textarea|select/i.test(e.target.tagName) || !elegido) return;
       e.preventDefault();
