@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.35
+// @version      0.36
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -69,7 +69,8 @@
     paisesCombustible: 'España',  // países cuyo depósito de la corporación se vigila (separados por comas)
     transporteCombustible: 'inmediata', // refinería → estación: 'defecto' (3 h), 'rapida' (45 min) o 'inmediata'
     refineriaOtroPais: false,     // si su estación está llena, ¿proponer llevarlo a otro país (+2.700 €)?
-    crudoMaxEurL: 0,              // Rellenar refinerías: saltar países con el crudo por encima de este precio (0 = sin límite)
+    crudoMaxEurL: 0,
+    colchonDias: 2,               // Inicio: días de gastos fijos que quieres guardar antes de comprar camiones              // Rellenar refinerías: saltar países con el crudo por encima de este precio (0 = sin límite)
     costeRenovarExtra: 0,         // € que vale tu tiempo por renovar cada camión
   };
   const CAMPOS_AJUSTES = [
@@ -91,6 +92,7 @@
     ['transporteCombustible', 'Velocidad al transportar combustible de refinería a estación', 'select', ['inmediata', 'rapida', 'defecto']],
     ['refineriaOtroPais', 'Refinerías: incluir llevarlo a otro país si su estación está llena (+2.700 €)', 'check'],
     ['crudoMaxEurL', 'Rellenar refinerías: precio máximo del crudo en €/L (0 = sin límite)', 'number'],
+    ['colchonDias', 'Días de gastos fijos a guardar antes de comprar camiones', 'number'],
     ['costeRenovarExtra', 'Valor de tu tiempo por renovar cada camión (€)', 'number'],
   ];
   const AJ = { ...AJUSTES_DEFECTO, ...store.get('ajustes', {}) };
@@ -439,6 +441,9 @@
         r.cells[iG].appendChild(info);
         const txt = (i) => (i >= 0 ? r.cells[i].textContent.trim() : '');
         filas.push({ r, salida: txt(iS), destino: txt(iDe), tipo: txt(iT), km, pago, neto, minutos, porMin });
+        // País del destino = número de su bandera (el mismo que el de la estación de la corporación)
+        const banderaDestino = (r.cells[iDe]?.querySelector('img')?.getAttribute('src') || '').match(/(\d+)\.png/)?.[1];
+        if (banderaDestino && iDe >= 0) combustibleEnDestino(r.cells[iDe], banderaDestino);
       });
 
       filas.sort((a, b) => b.porMin - a.porMin)
@@ -1865,14 +1870,16 @@
       if (pais && m) {
         const litros = Math.round(+m[2]);
         const total = m[3] != null ? Math.round(+m[3]) : litros;
-        out[pais] = { max: +m[1], litros, enCamino: Math.max(0, total - litros), hueco: +m[1] - total };
+        const id = ((r.cells[1]?.innerHTML || '').match(/ProgressBar\('fuel(\d+)'/) || [])[1];
+        out[pais] = { id, max: +m[1], litros, enCamino: Math.max(0, total - litros), hueco: +m[1] - total };
       }
     });
     return out;
   }
   async function combustibleCorp(forzar = false) {
     const c = store.get('corpFuel', null);
-    if (!forzar && c && Date.now() - c.t < 10 * 60 * 1000) return c;
+    const conId = c && Object.values(c.paises || {})[0]?.id; // los datos de versiones anteriores no traen el número de país
+    if (!forzar && c && conId && Date.now() - c.t < 10 * 60 * 1000) return c;
     const doc = pagina === 'concernbuildings' && /concernfuelstations/.test(location.search)
       ? document : await cargarDoc('index.php?a=concernbuildings&t=concernfuelstations');
     const paises = leerCombustibleCorp(doc);
@@ -2134,6 +2141,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.36': 'Inicio: resumen del día (técnico, luz y agua, jubilaciones, licencias, neumáticos, refinerías y estaciones) y cuántos camiones puedes comprar. Viajes: ⛽ con el combustible de la corporación en el país de destino.',
     '0.35': 'Cargas: el Espacio ya no vuelve a una carga anterior que ya habías hecho; la lista se corrige con el estado real de cada carga al abrirla.',
     '0.34': 'Neumáticos de temporada: en la Tienda general, Espacio compra juegos hasta tener uno por camión; en el Garaje, se señala el botón que los cambia todos.',
     '0.33': 'Refinerías: el hueco de cada estación cuenta el combustible que ya va de camino (también el que envían otros de la corporación).',
@@ -2219,6 +2227,100 @@
     boton(`Comprar neumáticos de ${tipo}`, () => { store.set('neumaticoElegido', tipo); location.href = 'index.php?a=shopcompany'; }).classList.add('lth-sec');
   }
 
+
+  // ===== 19. Combustible de la corporación en el país de destino (Viajes) =====
+  let corpFuelPromesa = null;
+  function combustibleEnDestino(celda, idPais) {
+    if (celda.querySelector('.lth-dfuel')) return;
+    corpFuelPromesa = corpFuelPromesa || combustibleCorp().catch(() => null);
+    corpFuelPromesa.then((c) => {
+      const v = c && Object.values(c.paises).find((x) => x.id === idPais);
+      if (!v || celda.querySelector('.lth-dfuel')) return;
+      const pct = Math.round((v.litros / v.max) * 100);
+      const d = document.createElement('div');
+      d.className = 'lth-dfuel';
+      d.style.cssText = `font-size:11px;font-weight:600;color:${pct < 15 ? '#dc2626' : pct < 40 ? '#ea580c' : '#16a34a'}`;
+      d.textContent = `⛽ ${pct} %`;
+      d.title = `Combustible de la corporación en el país de destino: ${fmt(v.litros)} / ${fmt(v.max)} L` + (pct < 15 ? ' · casi vacía: al repostar allí puede que pagues' : '');
+      celda.appendChild(d);
+    });
+  }
+
+  // ===== 20. Inicio: resumen del día y cuántos camiones puedes comprar =====
+  // Refinerías para el resumen: cuántas faltan por rellenar de crudo y cuántas tienen combustible que cabe en su estación
+  async function resumenCorporacion() {
+    const c = store.get('resumenCorp', null);
+    if (c && Date.now() - c.t < 30 * 60 * 1000) return c;
+    const est = leerCombustibleCorp(await cargarDoc('index.php?a=concernbuildings&t=concernfuelstations'));
+    const ref = await cargarDoc(URL_REFINERIAS);
+    const tb = [...ref.querySelectorAll('table')].find((t) => /Petróleo crudo/.test(t.textContent));
+    let porRellenar = 0, paraLlevar = 0;
+    [...(tb?.rows || [])].slice(1).forEach((r) => {
+      const pais = (r.cells[0]?.textContent.replace(/\s+/g, ' ').trim().match(/^(.+?)\s*\(/) || [])[1]?.trim();
+      const [crudo, fuel] = barras(r.innerHTML);
+      if (crudo && crudo.litros < crudo.max * 0.9) porRellenar++;
+      if (fuel && fuel.litros >= fuel.max && est[pais] && est[pais].hueco >= fuel.litros) paraLlevar++;
+    });
+    const bajas = Object.entries(est).filter(([, v]) => (v.litros + v.enCamino) / v.max < 0.25).map(([p]) => p);
+    const nuevo = { t: Date.now(), porRellenar, paraLlevar, bajas };
+    store.set('resumenCorp', nuevo);
+    store.set('corpFuel', { t: Date.now(), paises: est });
+    return nuevo;
+  }
+  async function resumenDelDia() {
+    const caja = nota('📋 Resumen del día: leyendo…');
+    const ok = (t) => `<span class="lth-ok">✓</span> ${t}`;
+    const mal = (t, url) => `<span class="lth-mal">⚠</span> ${url ? `<a href="${url}" style="color:#fca5a5">${t}</a>` : t}`;
+    const lineas = [];
+    // Contratos (técnico obligatorio para que el técnico jefe repare)
+    const c = store.get('contratos', {});
+    const vivo = (t) => (c[t]?.fines || []).some((f) => f > Date.now());
+    if (!c['Técnicos']) lineas.push('<span class="lth-dim">· Técnico: entra una vez en Contratos</span>');
+    else lineas.push(vivo('Técnicos') ? ok('Técnico contratado') : mal('Sin técnico: el jefe no repara', 'index.php?a=contracts'));
+    if (c.Electricidad || c.Agua) {
+      const faltan = ['Electricidad', 'Agua'].filter((t) => c[t] && !vivo(t));
+      lineas.push(faltan.length ? mal(`Sin ${faltan.join(' ni ').toLowerCase()}`, 'index.php?a=utilities') : ok('Luz y agua'));
+    }
+    // Jubilaciones
+    const pronto = Object.values(store.get('edades', {})).filter((x) => diasParaJubilar(x) < 2).length;
+    if (Object.keys(store.get('edades', {})).length) lineas.push(pronto ? mal(`${pronto} se jubilan en menos de 2 días`, 'index.php?a=employees') : ok('Sin jubilaciones próximas'));
+    // Licencias
+    const lic = store.get('licencias.cola', null);
+    if (lic) lineas.push(lic.ids.length ? mal(`${lic.ids.length} camionero(s) sin licencia ${CFG.licenciaObjetivo}`, 'index.php?a=employees') : ok(`Licencias ${CFG.licenciaObjetivo}`));
+    // Neumáticos y temporada
+    const temp = store.get('temporada', '');
+    const gastados = Object.values(store.get('neumaticos', {})).filter((v) => v.pct < 20).length;
+    if (temp) {
+      const toca = tipoNeumaticoQueToca();
+      lineas.push((gastados ? mal(`${gastados} camión(es) con neumáticos bajo el 20 %`, 'index.php?a=garage') : ok('Neumáticos')) +
+        ` <span class="lth-dim">(${temp} → ${SIGUIENTE_TEMP[temp]}: toca ${toca})</span>`);
+    }
+    caja.innerHTML = '📋 <b>Resumen del día</b><br>' + lineas.join('<br>') + '<br><span class="lth-dim">Corporación: leyendo…</span>';
+    try {
+      const r = await resumenCorporacion();
+      lineas.push(r.porRellenar ? mal(`${r.porRellenar} refinería(s) por rellenar de crudo`, 'index.php?a=concernoilrefineries_fill') : ok('Refinerías con crudo'));
+      lineas.push(r.paraLlevar ? mal(`${r.paraLlevar} refinería(s) listas para llevar a su estación`, URL_REFINERIAS) : ok('Nada que transportar'));
+      if (r.bajas.length) lineas.push(mal(`Estaciones bajo el 25 %: ${r.bajas.slice(0, 4).join(', ')}${r.bajas.length > 4 ? '…' : ''}`, 'index.php?a=concernbuildings&t=concernfuelstations'));
+      caja.innerHTML = '📋 <b>Resumen del día</b><br>' + lineas.join('<br>');
+    } catch (e) {
+      caja.innerHTML = '📋 <b>Resumen del día</b><br>' + lineas.join('<br>') + '<br><span class="lth-dim">No pude leer la corporación</span>';
+      console.error('[LTH]', e);
+    }
+  }
+  // Cuántos camiones puedes comprar con el dinero de la cuenta, guardando un colchón de gastos fijos
+  async function cuantosCamiones() {
+    const t = document.body.textContent.replace(/\s+/g, ' ');
+    const liquido = num((t.match(/€ ?([\d.]+) Cuenta de pago/) || [])[1]);
+    if (!isFinite(liquido)) return;
+    const f = await fijosDia().catch(() => null);
+    const fijos = f && isFinite(f.seguro) ? -(f.seguro + f.deprec + (f.otro || 0)) : 0;
+    const colchon = fijos * (+CFG.colchonDias || 0);
+    const coste = CFG.precioCabina + CFG.precioRemolque + CFG.accesorios + 2 * CFG.empleado;
+    const n = Math.max(0, Math.floor((liquido - colchon) / coste));
+    nota(`🚚 Con ${fmt(liquido)} € en cuenta puedes comprar <b>${n}</b> camión(es)` +
+      `<br><span class="lth-dim">${fmt(coste)} € cada uno (cabina, remolque, accesorios y 2 empleados), guardando ${fmt(colchon)} € (${CFG.colchonDias} días de fijos). Sin contar ampliar garaje y almacén ni licencias.</span>`);
+  }
+
   // ===== Arranque =====
   try {
     if (continuarTrasVenta()) return;
@@ -2291,8 +2393,10 @@
     } else if (pagina === 'employees_select') {
       apuntarEdad(document, new URLSearchParams(location.search).get('e'));
     } else if (pagina === 'home') {
+      resumenDelDia();
       registrarInicio();
       panelFijos();
+      cuantosCamiones();
     } else if (pagina === 'finance') {
       panelFijos();
     }
