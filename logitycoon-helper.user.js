@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.38
+// @version      0.39
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -177,11 +177,15 @@
     t.textContent = 'LogiTycoon Helper';
     t.style.cursor = 'pointer';
     t.title = 'Plegar / desplegar (tecla H)';
+    t.id = 'lth-titulo';
     const plegar = (si) => {
       [...p.children].slice(1).forEach((c) => { c.style.display = si ? 'none' : ''; });
       store.set('panelPlegado', si);
-      t.textContent = si ? '▸ LogiTycoon Helper (plegado · H)' : '▾ LogiTycoon Helper';
+      t.textContent = si ? resumenPlegado() : '▾ LogiTycoon Helper';
     };
+    // Plegado: al pasar el ratón por encima se despliega mientras esté encima
+    p.addEventListener('mouseenter', () => { if (store.get('panelPlegado', false)) [...p.children].slice(1).forEach((c) => { c.style.display = ''; }); });
+    p.addEventListener('mouseleave', () => { if (store.get('panelPlegado', false)) [...p.children].slice(1).forEach((c) => { c.style.display = 'none'; }); });
     let arrastrado = false;
     t.onclick = () => { if (!arrastrado) plegar(!store.get('panelPlegado', false)); };
     // Arrastrar el panel por la cabecera; cada navegador recuerda dónde lo dejaste (doble clic en la cabecera: vuelve a su sitio)
@@ -217,7 +221,7 @@
       plegar(!store.get('panelPlegado', false));
     });
     // Lo que se añada al panel después respeta el estado plegado
-    t.textContent = store.get('panelPlegado', false) ? '▸ LogiTycoon Helper (plegado · H)' : '▾ LogiTycoon Helper';
+    t.textContent = store.get('panelPlegado', false) ? resumenPlegado() : '▾ LogiTycoon Helper';
     new MutationObserver(() => { if (store.get('panelPlegado', false)) [...p.children].slice(1).forEach((c) => { c.style.display = 'none'; }); })
       .observe(p, { childList: true });
     const engranaje = document.createElement('span');
@@ -482,7 +486,7 @@
       }),
     };
     listas.push(lista);
-    setTimeout(() => atenuarViajes(), 0);
+    setTimeout(() => { atenuarViajes(); bloquesViajes(); }, 0);
     lista.filas.forEach(({ radio, r }) => {
       r.style.cursor = 'pointer';
       // El juego ya marca la opción al hacer clic en la fila; aquí solo se recuerda y se recuadra
@@ -534,13 +538,18 @@
       if (i < 0) return;
       // ¿La ciudad de salida ya está completa? Primer Espacio avisa; otro en 5 s acepta igualmente
       const f = l.filas[i].f;
-      if (balanceVivo && f?.salida && cupoCiudad(balanceVivo(), f.salida) <= 0 &&
-        !(avisoAceptar && avisoAceptar.firma === g.firma && Date.now() - avisoAceptar.t < 5000)) {
+      const recienAvisado = avisoAceptar && avisoAceptar.firma === g.firma && Date.now() - avisoAceptar.t < 5000;
+      const todoCompleto = balanceVivo && Object.entries(balanceVivo()).every(([x, v]) => v.aqui + v.llegan === 0 || cupoCiudad(balanceVivo(), x) <= 0);
+      // Ronda encadenada: si no queda cupo en ninguna ciudad, el segundo Espacio lleva al Almacén (Enter acepta igualmente)
+      if (todoCompleto && recienAvisado && e.code === 'Space') { e.preventDefault(); location.href = 'index.php?a=warehouse'; return; }
+      if (balanceVivo && f?.salida && cupoCiudad(balanceVivo(), f.salida) <= 0 && !recienAvisado) {
         avisoAceptar = { firma: g.firma, t: Date.now() };
         const sinCamiones = !(balanceVivo()[f.salida]?.aqui + balanceVivo()[f.salida]?.llegan);
         const caja = document.getElementById('lth-aviso-viaje') || Object.assign(nota(''), { id: 'lth-aviso-viaje' });
-        caja.innerHTML = `<span class="lth-mal">⚠ ${sinCamiones ? `No tienes camiones en ${f.salida}` : `${f.salida} ya está completa`}</span>` +
-          '<br><b>Espacio</b> otra vez (en 5 s) para aceptarlo igualmente';
+        caja.innerHTML = todoCompleto
+          ? '<span class="lth-ok">Bloque completo ✓</span> · <b>Espacio</b>: ir al Almacén a cargar · <b>Enter</b>: aceptar este igualmente'
+          : `<span class="lth-mal">⚠ ${sinCamiones ? `No tienes camiones en ${f.salida}` : `${f.salida} ya está completa`}</span>` +
+            '<br><b>Espacio</b> otra vez (en 5 s) para aceptarlo igualmente';
         setTimeout(() => { if (Date.now() - avisoAceptar.t >= 5000) caja.innerHTML = ''; }, 5100);
         return e.preventDefault();
       }
@@ -635,7 +644,13 @@
       ? `<b>${k}: ${v}</b> <span class="lth-dim">← te esperan</span>` : `<span class="lth-dim">${k}: ${v}</span>`)).join('<br>'));
     if (pendientes.length) {
       const primera = elegirSiguiente(cargas, null, faseRonda()) || pendientes[0];
-      boton(`Abrir #${primera.numero} ${primera.estado} (${pendientes.length} pendientes)`, () => { location.href = `index.php?a=freight&n=${primera.n}`; });
+      boton(`Abrir #${primera.numero} ${primera.estado} (${pendientes.length} pendientes) · Espacio`, () => { location.href = `index.php?a=freight&n=${primera.n}`; });
+      // Ronda encadenada: Espacio en el Almacén abre la primera carga que te espera
+      document.addEventListener('keydown', (e) => {
+        if (e.code !== 'Space' || e.repeat || e.ctrlKey || e.metaKey || e.altKey || /input|textarea|select/i.test(e.target.tagName)) return;
+        e.preventDefault();
+        location.href = `index.php?a=freight&n=${primera.n}`;
+      });
     }
     // Cargas saltadas por falta de camión, remolque o empleado, y por qué
     const saltadas = sinRecursos();
@@ -806,13 +821,18 @@
       '<br><b>D</b> ' + (accion ? `«${accion.textContent.trim()}»` : 'acción') + ' · <b>N</b> siguiente carga' +
       '<br><b>Espacio</b>: siguiente paso' + (faltan.length ? ` (falta: ${faltan.join(', ')})` : '')
     );
+    // Ronda encadenada: sin cargas pendientes, tras cargar o mandar a conducir → Almacén (apunta las llegadas);
+    // tras descargar o terminar → Estación de servicio (y de ahí a Viajes)
+    const finRonda = () => (['Llegado', 'Descargado'].includes(faseRonda())
+      ? { url: 'index.php?a=fuelstation', txt: 'Ronda hecha ✓ → Estación de servicio' }
+      : { url: 'index.php?a=warehouse', txt: 'Ronda hecha ✓ → Almacén' });
     const sig = boton('Siguiente pendiente →', async (b) => {
       b.textContent = 'Buscando…';
       const s = await siguientePendiente(actual, faseBusca);
       if (s) location.href = `index.php?a=freight&n=${s.n}`;
-      else b.textContent = 'No quedan pendientes ✓';
+      else location.href = finRonda().url;
     });
-    siguientePendiente(actual, faseBusca).then((s) => { sig.textContent = s ? `Siguiente: #${s.numero} ${s.estado} →` : 'No quedan pendientes ✓'; });
+    siguientePendiente(actual, faseBusca).then((s) => { sig.textContent = s ? `Siguiente: #${s.numero} ${s.estado} →` : finRonda().txt; });
 
     const asignar = (a) => {
       const b = botonOnclick(a.re);
@@ -908,7 +928,8 @@
     }
     function paginaSiguiente() {
       const a = [...document.querySelectorAll('.pagination a')].find((x) => x.textContent.trim() === '»');
-      if (a) location.href = a.getAttribute('href');
+      if (a) { location.href = a.getAttribute('href'); return true; }
+      return false;
     }
     pintar(true);
     // Cuando el juego redibuja la tabla, se vuelven a poner los colores
@@ -922,7 +943,8 @@
       if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
       const k = e.key.toLowerCase();
       if (k in FUENTES) repostar(k);
-      else if (e.code === 'Space') { if (!repostar(CFG.fuentePorDefecto)) paginaSiguiente(); }
+      // Ronda: sin camiones por repostar ni más páginas, el Espacio lleva a Viajes a coger el siguiente bloque
+      else if (e.code === 'Space') { if (!repostar(CFG.fuentePorDefecto) && !paginaSiguiente()) location.href = 'index.php?a=trips'; }
       else if (k === 's') { const sig = porRepostar(leerFilas())[0]; if (sig) { saltados.add(sig.id); pintar(true); } }
       else if (k === 'n') paginaSiguiente();
       else return;
@@ -1557,6 +1579,27 @@
       r.title = op === '0.35' ? `No tienes camiones en ${f.salida}` : op === '0.6' ? `${f.salida} ya está completa` : '';
     }));
   }
+  // Bloques de viajes: como cada oferta se acepta una vez por camión, qué deja cada ruta con toda la flota disponible
+  // en su ciudad de salida. Ordenadas por €/min (igual que la lista). Clic en una ruta: marcar ese viaje.
+  function bloquesViajes() {
+    const todas = listas.flatMap((l) => l.filas.map((x) => ({ ...x, lista: l }))).filter((x) => x.f && x.f.salida && x.f.destino && isFinite(x.f.neto));
+    if (!todas.length) return;
+    const b = balanceVivo ? balanceVivo() : null;
+    const mejores = todas.map((x) => ({ ...x, cupo: b ? Math.max(0, cupoCiudad(b, x.f.salida)) : 0 }))
+      .filter((x) => !b || x.cupo > 0)
+      .sort((p, q) => q.f.porMin - p.f.porMin).slice(0, 3);
+    const caja = document.getElementById('lth-bloques') || Object.assign(nota(''), { id: 'lth-bloques' });
+    if (!mejores.length) { caja.innerHTML = '<span class="lth-dim">🧭 No queda cupo en las ciudades de estos viajes</span>'; return; }
+    caja.innerHTML = '🧭 <b>Mejores bloques</b> <span class="lth-dim">(clic: marcar ese viaje)</span>';
+    mejores.forEach((x) => {
+      const d = document.createElement('div');
+      d.style.cssText = 'cursor:pointer;padding:2px 0';
+      d.innerHTML = `<b>${x.f.salida} → ${x.f.destino}</b>: ${fmt(x.f.neto)} € · ${fmt(x.f.km)} km · ${fmt(x.f.porMin)} €/min` +
+        (x.cupo ? `<br><span class="lth-dim">× ${x.cupo} camiones = <span class="lth-ok">${fmt(x.f.neto * x.cupo)} €</span></span>` : '');
+      d.onclick = () => { x.radio.checked = true; elegir(x.lista, x.radio); x.r.scrollIntoView({ block: 'center', behavior: 'smooth' }); };
+      caja.appendChild(d);
+    });
+  }
   async function balanceViajes() {
     const caja = nota('Camiones por ciudad: leyendo…');
     let datos, extra = {};
@@ -1566,6 +1609,7 @@
         htmlBalance(balancePorCiudad(datos, extra));
       balanceVivo = () => balancePorCiudad(datos, extra);
       atenuarViajes();
+      bloquesViajes();
     };
     // Releer todo: garaje, empleados y almacén (tras comprar camiones, contratar o mover gente)
     boton('↻ Recalcular camiones por ciudad', async (b) => {
@@ -1738,15 +1782,15 @@
 
   // ===== 10. Chuleta de atajos: tecla ? (o «? Atajos» en el panel) =====
   const VIAJES_ATAJOS = [['↑ ↓', 'Elegir viaje (el mejor queda junto al botón)'], ['Espacio / Enter', 'Aceptar el viaje marcado; se queda marcado para repetir'],
-    ['Espacio ×2', 'Si la ciudad de salida ya está completa, el primero avisa y el segundo acepta igual'], ['Clic en la fila', 'Marcar ese viaje']];
+    ['Espacio ×2', 'Si la ciudad de salida ya está completa, el primero avisa y el segundo acepta igual; si TODO está completo, el segundo te lleva al Almacén (Enter acepta igual)'], ['Clic en la fila', 'Marcar ese viaje']];
   const ATAJOS = {
     trips: VIAJES_ATAJOS, trips_all: VIAJES_ATAJOS, concernfreights: VIAJES_ATAJOS,
-    warehouse: [['Botón «Abrir…»', 'Ir a la siguiente carga que te espera']],
+    warehouse: [['Espacio', 'Abrir la primera carga que te espera']],
     freight: [['1', 'Asignar empleados'], ['2', 'Asignar camión'], ['3', 'Asignar remolque'], ['A', 'Asignar todo (premium)'],
       ['D', 'Acción principal: cargar, conducir, descargar, terminar'], ['N', 'Siguiente carga pendiente (mismo bloque)'],
-      ['Espacio', 'El siguiente paso que falte; si el combustible no llega, el primero solo avisa']],
+      ['Espacio', 'El siguiente paso que falte; si el combustible no llega, el primero solo avisa; sin más cargas, sigue la ronda (Almacén o Estación)']],
     fuelstation: [['C', 'Repostar el marcado con la corporación'], ['P', 'Repostar en estación pública'], ['T', 'Repostar del tanque propio'],
-      ['Espacio', 'Repostar con la fuente por defecto'], ['S', 'Saltar este camión'], ['N', 'Página siguiente']],
+      ['Espacio', 'Repostar con la fuente por defecto; sin más camiones, ir a Viajes'], ['S', 'Saltar este camión'], ['N', 'Página siguiente']],
     garage_truck: [['Espacio', 'Montar navegación → bloqueo → ir al siguiente al que le falte'], ['N', 'Siguiente camión con algo pendiente'], ['V V', 'Vender y pasar al siguiente']],
     garage_trailer: [['N', 'Siguiente remolque'], ['V V', 'Vender y pasar al siguiente']],
     truckstore: [['Espacio', 'Comprar otra cabina del modelo marcado']],
@@ -1931,8 +1975,11 @@
   }
   const pctTxt = (v) => `${Math.round(((v.litros + v.enCamino) / v.max) * 100)} %`;
   // Pestaña Refinerías: a dónde puede ir el combustible de cada una, y Espacio = transportar la siguiente
+  let colaRefinerias = [];
+  let teclaRefinerias = false;
   async function mejorarRefinerias() {
-    const caja = nota('Refinerías: leyendo estaciones…');
+    const caja = document.getElementById('lth-refcaja') || Object.assign(nota(''), { id: 'lth-refcaja' });
+    caja.innerHTML = 'Refinerías: leyendo estaciones…';
     try {
       const estaciones = await estadoEstaciones();
       const tb = [...document.querySelectorAll('table')].find((t) => /Petróleo crudo/.test(t.textContent));
@@ -1977,19 +2024,25 @@
         (listas.length ? '<br><b>Espacio</b>: transportar la siguiente (verde primero)' : '');
       store.set('refinerias.cola', listas.map((x) => ({ pais: x.pais, destino: x.destino })));
       store.set('refinerias.litros', Object.fromEntries(filas.map((f) => [f.pais, f.fuel.max])));
-      document.addEventListener('keydown', (e) => {
-        if (e.code !== 'Space' || e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
-        const sig = listas[0];
-        if (!sig) return;
-        e.preventDefault();
-        store.set('refinerias.destino', { origen: sig.pais, destino: sig.destino, t: Date.now() });
-        sig.boton.click();
-      });
+      colaRefinerias = listas;
+      if (!teclaRefinerias) {
+        teclaRefinerias = true;
+        document.addEventListener('keydown', (e) => {
+          if (e.code !== 'Space' || e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
+          if (!document.querySelector('.lth-ref')) return; // ya no se está viendo la pestaña Refinerías
+          const sig = colaRefinerias[0];
+          if (!sig) return;
+          e.preventDefault();
+          store.set('refinerias.destino', { origen: sig.pais, destino: sig.destino, t: Date.now() });
+          sig.boton.click();
+        });
+      }
     } catch (e) { caja.textContent = 'No pude leer las estaciones (mira la consola)'; console.error('[LTH]', e); }
   }
   // Pestaña Estaciones de servicio: hueco libre de cada una, contando lo que va de camino
   async function mejorarEstacionesCorp() {
-    const caja = nota('Estaciones: leyendo cargas en camino…');
+    const caja = document.getElementById('lth-estcaja') || Object.assign(nota(''), { id: 'lth-estcaja' });
+    caja.innerHTML = 'Estaciones: leyendo…';
     try {
       const estaciones = await estadoEstaciones();
       const tb = [...document.querySelectorAll('table')].find((t) => /Combustible \(L\)/.test(t.textContent));
@@ -2009,7 +2062,7 @@
       });
       const bajas = Object.values(estaciones).filter((v) => (v.litros + v.enCamino) / v.max < 0.5).length;
       caja.innerHTML = `${bajas} estación(es) por debajo del 50 %` + '<br><span class="lth-dim">Las refinerías listas para llevarlas, en la pestaña Refinerías (Espacio)</span>';
-      boton('Ir a Refinerías', () => { location.href = URL_REFINERIAS; });
+      if (!document.getElementById('lth-irref')) boton('Ir a Refinerías', () => { location.href = URL_REFINERIAS; }).id = 'lth-irref';
     } catch (e) { caja.textContent = 'No pude leer las cargas en camino (mira la consola)'; console.error('[LTH]', e); }
   }
   // Pantalla de transporte: destino elegido (su estación o la que tenga hueco), tipo por defecto; Espacio = transportar
@@ -2148,6 +2201,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.39': 'Ronda encadenada con el Espacio (Almacén → cargas → Almacén / Estación → Viajes → Almacén), mejores bloques de viajes por ruta, panel plegado en una línea que se abre al pasar el ratón, y Refinerías/Estaciones de la corporación detectadas al cambiar de pestaña.',
     '0.38': 'Cuenta atrás en la pestaña y aviso (notificación y sonido) cuando llegan los camiones; en Rellenar crudo, sin pendientes el Espacio vuelve a Refinerías.',
     '0.37': 'Inicio: los camiones que puedes comprar cuentan los niveles de garaje y almacén que hacen falta; el resumen se actualiza tras rellenar o transportar en las refinerías.',
     '0.36': 'Inicio: resumen del día (técnico, luz y agua, jubilaciones, licencias, neumáticos, refinerías y estaciones) y cuántos camiones puedes comprar. Viajes: ⛽ con el combustible de la corporación en el país de destino.',
@@ -2393,6 +2447,16 @@
   }
 
 
+  // Panel plegado en una línea: llegada, avisos en rojo y lo que espera el Espacio
+  function resumenPlegado() {
+    const partes = ['▸ LTH'];
+    const l = store.get('llegadas', null);
+    const ahora = Date.now();
+    if (l) partes.push(ahora < l.t0 ? `⏳ ${mmss(l.t0 - ahora)}` : ahora < l.t1 ? `🚚 ${mmss(l.t1 - ahora)}` : '✅ llegados');
+    const avisos = document.querySelectorAll('#lth-panel .lth-mal').length;
+    if (avisos) partes.push(`⚠ ${avisos}`);
+    return partes.join(' · ') + ' (H)';
+  }
   // ===== 22. Llegadas: cuenta atrás en la pestaña y aviso cuando llegan los camiones =====
   // Se apunta al pasar por el Almacén: cada carga «Conduciendo» trae lo que le falta (temporizador del juego).
   function apuntarLlegadas(cargas) {
@@ -2445,6 +2509,8 @@
   function vigilarLlegadas() {
     const original = document.title;
     const tic = () => {
+      const tt = document.getElementById('lth-titulo');
+      if (tt && store.get('panelPlegado', false)) tt.textContent = resumenPlegado();
       const l = store.get('llegadas', null);
       if (!l) { if (document.title !== original) document.title = original; return; }
       const ahora = Date.now();
@@ -2526,10 +2592,18 @@
         else b.textContent = 'Todos tienen los accesorios ✓';
       });
       avisoRenovacion();
-    } else if (pagina === 'concernbuildings' && /concernoilrefineries/.test(location.search)) {
-      mejorarRefinerias();
-    } else if (pagina === 'concernbuildings' && /concernfuelstations/.test(location.search)) {
-      mejorarEstacionesCorp();
+    } else if (pagina === 'concernbuildings') {
+      // El juego cambia de pestaña (Visión de conjunto, Estaciones, Refinerías) sin recargar: se mira qué tabla hay
+      const revisar = () => {
+        const ref = [...document.querySelectorAll('table')].find((t) => /Petróleo crudo/.test(t.textContent));
+        const est = [...document.querySelectorAll('table')].find((t) => /Combustible \(L\)/.test(t.textContent) && /Precio público/.test(t.textContent));
+        if (ref && !ref.dataset.lth) { ref.dataset.lth = '1'; store.set('resumenCorp', null); mejorarRefinerias(); }
+        if (est && !est.dataset.lth) { est.dataset.lth = '1'; store.set('resumenCorp', null); mejorarEstacionesCorp(); }
+      };
+      revisar();
+      let espera;
+      new MutationObserver(() => { clearTimeout(espera); espera = setTimeout(revisar, 200); })
+        .observe(document.querySelector('.page-content') || document.body, { childList: true, subtree: true });
     } else if (pagina === 'shopcompany') {
       mejorarTiendaNeumaticos();
     } else if (pagina === 'concernoilrefineries_fill') {
