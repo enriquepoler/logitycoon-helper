@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.36
+// @version      0.37
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -963,7 +963,7 @@
       const mismo = prev && prev.modelo === b.value;
       store.set(clave, { modelo: b.value, compradas: (mismo ? prev.compradas : 0) + 1 });
       // La flota ha cambiado: la lista de vehículos y el balance por ciudad se vuelven a leer la próxima vez
-      store.set('ids.truck', null); store.set('ids.trailer', null); store.set('flota.cache', null);
+      store.set('ids.truck', null); store.set('ids.trailer', null); store.set('flota.cache', null); store.set('edificios', null);
     }));
     const info = nota(`<b>Espacio</b>: comprar otr${etiqueta === 'cabina' ? 'a' : 'o'} ${etiqueta} del modelo marcado` +
       (g ? `<br>Modelo ${g.modelo} · comprad${etiqueta === 'cabina' ? 'as' : 'os'} seguid${etiqueta === 'cabina' ? 'as' : 'os'}: <b>${g.compradas}</b>` : '<br>Pulsa «Comprar» en el modelo que quieras la primera vez'));
@@ -2141,6 +2141,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.37': 'Inicio: los camiones que puedes comprar cuentan los niveles de garaje y almacén que hacen falta; el resumen se actualiza tras rellenar o transportar en las refinerías.',
     '0.36': 'Inicio: resumen del día (técnico, luz y agua, jubilaciones, licencias, neumáticos, refinerías y estaciones) y cuántos camiones puedes comprar. Viajes: ⛽ con el combustible de la corporación en el país de destino.',
     '0.35': 'Cargas: el Espacio ya no vuelve a una carga anterior que ya habías hecho; la lista se corrige con el estado real de cada carga al abrirla.',
     '0.34': 'Neumáticos de temporada: en la Tienda general, Espacio compra juegos hasta tener uno por camión; en el Garaje, se señala el botón que los cambia todos.',
@@ -2250,7 +2251,7 @@
   // Refinerías para el resumen: cuántas faltan por rellenar de crudo y cuántas tienen combustible que cabe en su estación
   async function resumenCorporacion() {
     const c = store.get('resumenCorp', null);
-    if (c && Date.now() - c.t < 30 * 60 * 1000) return c;
+    if (c && Date.now() - c.t < 10 * 60 * 1000) return c;
     const est = leerCombustibleCorp(await cargarDoc('index.php?a=concernbuildings&t=concernfuelstations'));
     const ref = await cargarDoc(URL_REFINERIAS);
     const tb = [...ref.querySelectorAll('table')].find((t) => /Petróleo crudo/.test(t.textContent));
@@ -2312,13 +2313,75 @@
     const t = document.body.textContent.replace(/\s+/g, ' ');
     const liquido = num((t.match(/€ ?([\d.]+) Cuenta de pago/) || [])[1]);
     if (!isFinite(liquido)) return;
-    const f = await fijosDia().catch(() => null);
-    const fijos = f && isFinite(f.seguro) ? -(f.seguro + f.deprec + (f.otro || 0)) : 0;
-    const colchon = fijos * (+CFG.colchonDias || 0);
-    const coste = CFG.precioCabina + CFG.precioRemolque + CFG.accesorios + 2 * CFG.empleado;
-    const n = Math.max(0, Math.floor((liquido - colchon) / coste));
-    nota(`🚚 Con ${fmt(liquido)} € en cuenta puedes comprar <b>${n}</b> camión(es)` +
-      `<br><span class="lth-dim">${fmt(coste)} € cada uno (cabina, remolque, accesorios y 2 empleados), guardando ${fmt(colchon)} € (${CFG.colchonDias} días de fijos). Sin contar ampliar garaje y almacén ni licencias.</span>`);
+    const caja = nota('🚚 Calculando cuántos camiones caben…');
+    try {
+      const f = await fijosDia().catch(() => null);
+      const fijos = f && isFinite(f.seguro) ? -(f.seguro + f.deprec + (f.otro || 0)) : 0;
+      const colchon = fijos * (+CFG.colchonDias || 0);
+      const ed = await edificios();
+      if (!ed.garaje || !ed.almacen) { caja.innerHTML = '<span class="lth-dim">🚚 No pude leer la capacidad de Edificios</span>'; return; }
+      const p = planCompra(liquido - colchon, ed);
+      caja.innerHTML = `🚚 Con ${fmt(liquido)} € puedes ampliar <b>${p.n}</b> camión(es)` +
+        (p.n ? ` <span class="lth-dim">(${fmt(p.gastado)} € en total)</span>` : '') +
+        `<br><span class="lth-dim">Garaje ${ed.garaje.usado}/${ed.garaje.cap} plazas` +
+        (p.huecosGaraje > 0 ? ` (caben ${p.huecosGaraje} más sin ampliar)` : ' (lleno)') +
+        ` · almacén ${ed.almacen.cap} cargas.` +
+        ` El siguiente cuesta ${fmt(p.primero)} € (vehículo ${fmt(p.vehiculo)} + edificios).` +
+        (p.n ? ` Para ${p.n}: +${p.nivelesG} nivel(es) de garaje y +${p.nivelesA} de almacén.` : '') +
+        ` Guardando ${fmt(colchon)} € (${CFG.colchonDias} días de fijos); sin licencias.</span>`;
+    } catch (e) { caja.innerHTML = '<span class="lth-dim">🚚 No pude calcularlo (mira la consola)</span>'; console.error('[LTH]', e); }
+  }
+
+  // ===== 21. Edificios: capacidad del garaje y del almacén, para saber cuántos camiones caben de verdad =====
+  // Garaje: «Camiones/ Remolques 80 / 80» (un camión ocupa 2: él y su remolque). Almacén: «Cargas 38 / 80».
+  // Cada nivel da 2 plazas y cuesta lo del siguiente nivel; el precio sube de nivel en nivel (garaje 10.000 × nivel, almacén 5.000 × nivel).
+  function leerEdificios(doc) {
+    // Texto con un espacio entre cada trozo (en una página leída en segundo plano no hay saltos de línea entre celdas)
+    const trozos = [];
+    const w = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+    while (w.nextNode()) if (!/^(SCRIPT|STYLE)$/.test(w.currentNode.parentNode.nodeName)) trozos.push(w.currentNode.nodeValue);
+    const t = trozos.join(' ').replace(/\s+/g, ' ');
+    const ed = (nombre, etiqueta) => {
+      const i = t.indexOf(nombre + ' Nivel');
+      if (i < 0) return null;
+      const seg = t.slice(i, i + 700).replace(/\s+/g, ' ');
+      const nivel = num((seg.match(/Nivel (\d+)/) || [])[1]);
+      const cuesta = num((seg.match(/Dinero \+ € ?([\d.]+) - [−-] € ?([\d.]+)/) || [])[2]);
+      const m = seg.match(new RegExp(etiqueta + ' [−-] \\d+ (\\d+) / (\\d+)'));
+      return isFinite(nivel) && isFinite(cuesta) && m ? { nivel, cuesta, usado: +m[1], cap: +m[2] } : null;
+    };
+    return { garaje: ed('Garaje', 'Camiones/ ?Remolques'), almacen: ed('Almacén', 'Cargas') };
+  }
+  async function edificios() {
+    if (pagina === 'properties') {
+      const e = leerEdificios(document);
+      if (e.garaje && e.almacen) store.set('edificios', { ...e, t: Date.now() });
+      return e;
+    }
+    const c = store.get('edificios', null);
+    if (c && Date.now() - c.t < 30 * 60 * 1000) return c;
+    const e = leerEdificios(await cargarDoc('index.php?a=properties'));
+    if (e.garaje && e.almacen) store.set('edificios', { ...e, t: Date.now() });
+    return e;
+  }
+  // Cuántos camiones puedes comprar de verdad: cada uno con sus niveles de garaje y almacén si no queda hueco
+  function planCompra(dinero, ed) {
+    const vehiculo = CFG.precioCabina + CFG.precioRemolque + CFG.accesorios + 2 * CFG.empleado;
+    const g = { ...ed.garaje }, a = { ...ed.almacen };
+    const pasoG = g.cuesta / (g.nivel + 1), pasoA = a.cuesta / (a.nivel + 1); // precio por nivel
+    let camiones = Math.floor(g.usado / 2), n = 0, gastado = 0, nivelesG = 0, nivelesA = 0;
+    for (;;) {
+      let coste = vehiculo, ng = 0, na = 0;
+      while (g.cap + 2 * ng < 2 * (camiones + 1)) { coste += pasoG * (g.nivel + 1 + ng); ng++; }
+      while (a.cap + 2 * na < 2 * (camiones + 1)) { coste += pasoA * (a.nivel + 1 + na); na++; }
+      if (gastado + coste > dinero) break;
+      gastado += coste; n++; camiones++;
+      g.nivel += ng; g.cap += 2 * ng; a.nivel += na; a.cap += 2 * na; nivelesG += ng; nivelesA += na;
+      if (n > 200) break;
+    }
+    const primero = vehiculo + (ed.garaje.cap >= 2 * (Math.floor(ed.garaje.usado / 2) + 1) ? 0 : ed.garaje.cuesta) +
+      (ed.almacen.cap >= 2 * (Math.floor(ed.garaje.usado / 2) + 1) ? 0 : ed.almacen.cuesta);
+    return { n, gastado, nivelesG, nivelesA, vehiculo, primero, huecosGaraje: Math.floor((ed.garaje.cap - ed.garaje.usado) / 2) };
   }
 
   // ===== Arranque =====
@@ -2329,6 +2392,8 @@
     setTimeout(() => { try { comprobarPagina(); } catch (e) { fallo('esta página', e); } }, 2500);
     if (pagina === 'contracts' || pagina === 'utilities') guardarContratos();
     if (volverARefinerias()) return;
+    // Tras pasar por refinerías, rellenar o transportar, el resumen de Inicio se vuelve a leer
+    if (/^concernoilrefineries/.test(pagina) || (pagina === 'concernbuildings' && /concernoilrefineries|concernfuelstations/.test(location.search))) store.set('resumenCorp', null);
     avisosContratos();
     if (pagina !== 'employees') avisoJubilaciones();
     if (pagina === 'fuelstation') panelCombustibleCorp();
@@ -2351,6 +2416,7 @@
       mejorarEstacion();
     } else if (pagina === 'properties') {
       costeAmpliar();
+      edificios();
     } else if (pagina === 'employees_upgrade') {
       mejorarLicencias();
     } else if (pagina === 'employees') {
