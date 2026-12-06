@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.34
+// @version      0.35
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -602,7 +602,10 @@
   // Elige la siguiente carga: misma fase del bloque si quedan; si no, la fase más avanzada con cargas
   function elegirSiguiente(cargas, actual, fase) {
     const saltar = sinRecursos();
-    const cand = cargas.filter((c) => esPendiente(c) && c.n !== actual && !saltar[c.n]);
+    // Se busca a partir de la carga actual (en el orden del almacén) y se da la vuelta: nunca se retrocede a una anterior
+    const i = cargas.findIndex((c) => c.n === actual);
+    const orden = i < 0 ? cargas : [...cargas.slice(i + 1), ...cargas.slice(0, i)];
+    const cand = orden.filter((c) => esPendiente(c) && c.n !== actual && !saltar[c.n]);
     if (fase && cand.some((c) => c.estado === fase)) return cand.find((c) => c.estado === fase);
     for (const f of CFG.ordenFases) { const c = cand.find((x) => x.estado === f); if (c) return c; }
     return cand[0];
@@ -718,6 +721,14 @@
   // pasar a la siguiente carga es instantáneo. Se relee si tiene más de 3 min o si ya no queda nada en ella.
   const sinFila = (cs) => cs.map(({ fila, ...c }) => c);
   function guardarRonda(cargas) { store.set('ronda', { t: Date.now(), cargas: sinFila(cargas) }); }
+  // Al abrir una carga, su entrada en la lista guardada pasa a tener el estado real de la página
+  // (si avanzó sin pasar por el script, deja de salir como pendiente en su fase antigua)
+  function actualizarEnRonda(n, estado) {
+    const r = store.get('ronda', null);
+    if (!r || !estado) return;
+    const c = r.cargas.find((x) => x.n === n);
+    if (c && c.estado.replace('✓', '') !== estado) { c.estado = estado; store.set('ronda', r); }
+  }
   function tacharEnRonda(n) {
     const r = store.get('ronda', null);
     if (!r) return;
@@ -745,6 +756,7 @@
     }, true);
     const accion = botonAccionPrincipal();
     // Si esta página ya no está en una fase pendiente (p. ej. «Descargando»), sigue el bloque en el que estabas
+    actualizarEnRonda(actual, fase);
     const faseBusca = esPendiente({ estado: fase }) ? fase : faseRonda();
     // ¿Falta camión, remolque o empleado en origen? Entonces esta carga se salta y no bloquea la ronda
     const faltaRecurso = fase === 'Aceptado' ? ASIGNACIONES.filter((a) => {
@@ -2122,6 +2134,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.35': 'Cargas: el Espacio ya no vuelve a una carga anterior que ya habías hecho; la lista se corrige con el estado real de cada carga al abrirla.',
     '0.34': 'Neumáticos de temporada: en la Tienda general, Espacio compra juegos hasta tener uno por camión; en el Garaje, se señala el botón que los cambia todos.',
     '0.33': 'Refinerías: el hueco de cada estación cuenta el combustible que ya va de camino (también el que envían otros de la corporación).',
     '0.32': 'Aviso en el panel si el juego cambia una página y el script ya no la entiende; estas novedades tras cada actualización.',
