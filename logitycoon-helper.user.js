@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.37
+// @version      0.38
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -11,6 +11,7 @@
 // @grant        unsafeWindow
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_notification
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -70,7 +71,9 @@
     transporteCombustible: 'inmediata', // refinería → estación: 'defecto' (3 h), 'rapida' (45 min) o 'inmediata'
     refineriaOtroPais: false,     // si su estación está llena, ¿proponer llevarlo a otro país (+2.700 €)?
     crudoMaxEurL: 0,
-    colchonDias: 2,               // Inicio: días de gastos fijos que quieres guardar antes de comprar camiones              // Rellenar refinerías: saltar países con el crudo por encima de este precio (0 = sin límite)
+    colchonDias: 2,
+    avisoLlegada: true,           // notificación (y sonido) cuando llegan los camiones que van conduciendo
+    sonidoLlegada: true,               // Inicio: días de gastos fijos que quieres guardar antes de comprar camiones              // Rellenar refinerías: saltar países con el crudo por encima de este precio (0 = sin límite)
     costeRenovarExtra: 0,         // € que vale tu tiempo por renovar cada camión
   };
   const CAMPOS_AJUSTES = [
@@ -93,6 +96,8 @@
     ['refineriaOtroPais', 'Refinerías: incluir llevarlo a otro país si su estación está llena (+2.700 €)', 'check'],
     ['crudoMaxEurL', 'Rellenar refinerías: precio máximo del crudo en €/L (0 = sin límite)', 'number'],
     ['colchonDias', 'Días de gastos fijos a guardar antes de comprar camiones', 'number'],
+    ['avisoLlegada', 'Avisar con una notificación cuando lleguen los camiones', 'check'],
+    ['sonidoLlegada', 'Sonido al llegar los camiones', 'check'],
     ['costeRenovarExtra', 'Valor de tu tiempo por renovar cada camión (€)', 'number'],
   ];
   const AJ = { ...AJUSTES_DEFECTO, ...store.get('ajustes', {}) };
@@ -619,6 +624,7 @@
   function mejorarAlmacen() {
     const cargas = leerCargas(document);
     guardarRonda(cargas);
+    apuntarLlegadas(cargas);
     const cuenta = {};
     cargas.forEach((c) => {
       cuenta[c.estado] = (cuenta[c.estado] || 0) + 1;
@@ -1749,7 +1755,7 @@
     contracts: [['↑ ↓', 'Cambiar de oferta'], ['Espacio / Enter', 'Aceptar la oferta marcada (se queda marcada)']],
     utilities: [['↑ ↓', 'Cambiar de oferta'], ['Espacio / Enter', 'Aceptar la oferta marcada (se queda marcada)']],
     shopcompany: [['Espacio', 'Comprar un juego de neumáticos (hasta tener uno por camión)'], ['I / V', 'Elegir invierno o verano']],
-    concernoilrefineries_fill: [['Espacio', 'Rellenar de crudo la refinería marcada y pasar a la siguiente'], ['S', 'Saltar esta refinería']],
+    concernoilrefineries_fill: [['Espacio', 'Rellenar de crudo la refinería marcada y pasar a la siguiente; sin pendientes, volver a Refinerías'], ['S', 'Saltar esta refinería']],
     concernoilrefineries_transportinfo: [['Espacio', 'Transportar al destino marcado y volver a Refinerías']],
   };
   const ATAJOS_SIEMPRE = [['H', 'Plegar / desplegar el panel'], ['?', 'Esta chuleta'], ['Esc', 'Cerrar la chuleta']];
@@ -2080,7 +2086,8 @@
       info.innerHTML = pend.length
         ? `<b>${pend.length}</b> refinería(s) por rellenar · ${fmt(total)} €<br>Siguiente: <b>${sig.pais}</b> ${fmt(sig.coste)} € (${String(sig.precio).replace('.', ',')} €/L)` +
           '<br><b>Espacio</b>: rellenar y pasar a la siguiente · <b>S</b>: saltar'
-        : '<span class="lth-ok">Todas las refinerías llenas ✓</span>' + (saltadas.size ? ` <span class="lth-dim">(${saltadas.size} saltada/s)</span>` : '');
+        : '<span class="lth-ok">Todas las refinerías llenas ✓</span>' + (saltadas.size ? ` <span class="lth-dim">(${saltadas.size} saltada/s)</span>` : '') +
+          '<br><b>Espacio</b>: volver a Refinerías para transportar';
       if (CFG.crudoMaxEurL > 0) info.innerHTML += `<br><span class="lth-dim">Se saltan las que pasan de ${CFG.crudoMaxEurL} €/L (en rojo)</span>`;
       setTimeout(() => { pintando = false; }, 0);
     }
@@ -2089,7 +2096,7 @@
       const sig = pendientes(leer())[0];
       if (e.code === 'Space') {
         e.preventDefault();
-        if (!sig) return;
+        if (!sig) { location.href = URL_REFINERIAS; return; } // todo relleno: a Refinerías para transportar
         hechos.add(sig.pais);
         sig.b.click();
         pintar(true);
@@ -2141,6 +2148,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.38': 'Cuenta atrás en la pestaña y aviso (notificación y sonido) cuando llegan los camiones; en Rellenar crudo, sin pendientes el Espacio vuelve a Refinerías.',
     '0.37': 'Inicio: los camiones que puedes comprar cuentan los niveles de garaje y almacén que hacen falta; el resumen se actualiza tras rellenar o transportar en las refinerías.',
     '0.36': 'Inicio: resumen del día (técnico, luz y agua, jubilaciones, licencias, neumáticos, refinerías y estaciones) y cuántos camiones puedes comprar. Viajes: ⛽ con el combustible de la corporación en el país de destino.',
     '0.35': 'Cargas: el Espacio ya no vuelve a una carga anterior que ya habías hecho; la lista se corrige con el estado real de cada carga al abrirla.',
@@ -2384,11 +2392,85 @@
     return { n, gastado, nivelesG, nivelesA, vehiculo, primero, huecosGaraje: Math.floor((ed.garaje.cap - ed.garaje.usado) / 2) };
   }
 
+
+  // ===== 22. Llegadas: cuenta atrás en la pestaña y aviso cuando llegan los camiones =====
+  // Se apunta al pasar por el Almacén: cada carga «Conduciendo» trae lo que le falta (temporizador del juego).
+  function apuntarLlegadas(cargas) {
+    const ahora = Date.now();
+    const llegan = cargas.filter((c) => c.estado === 'Conduciendo').map((c) => {
+      const html = c.fila.innerHTML;
+      const seg = +((html.match(/new \w*Timer\(\s*(\d+)/) || [])[1] || NaN);
+      const m = c.fila.textContent.match(/(\d{2}):(\d{2}):(\d{2})/);
+      const s = isFinite(seg) ? seg : m ? (+m[1] * 3600 + +m[2] * 60 + +m[3]) : NaN;
+      return isFinite(s) ? { t: ahora + s * 1000, destino: c.destino } : null;
+    }).filter(Boolean);
+    if (!llegan.length) {
+      // Nada en carretera: si ya habían llegado, se limpia la cuenta atrás
+      const prev = store.get('llegadas', null);
+      if (prev && prev.t1 < ahora) store.set('llegadas', null);
+      return;
+    }
+    const t0 = Math.min(...llegan.map((x) => x.t)), t1 = Math.max(...llegan.map((x) => x.t));
+    const destinos = [...new Set(llegan.map((x) => x.destino).filter(Boolean))];
+    const prev = store.get('llegadas', null);
+    // Si es la misma tanda, se conserva qué avisos ya se dieron
+    const misma = prev && Math.abs(prev.t1 - t1) < 90 * 1000;
+    store.set('llegadas', { t0, t1, n: llegan.length, destinos, avisadoPrimero: misma && prev.avisadoPrimero, avisadoTodos: misma && prev.avisadoTodos });
+  }
+  const mmss = (ms) => {
+    const s = Math.max(0, Math.round(ms / 1000));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
+    return (h ? `${h}:${String(m).padStart(2, '0')}` : `${m}`) + `:${String(x).padStart(2, '0')}`;
+  };
+  function pitido() {
+    if (!CFG.sonidoLlegada) return;
+    try {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      [0, 0.25].forEach((d) => {
+        const o = ctx.createOscillator(), g = ctx.createGain();
+        o.frequency.value = 880; o.connect(g); g.connect(ctx.destination);
+        g.gain.setValueAtTime(0.15, ctx.currentTime + d); g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + d + 0.2);
+        o.start(ctx.currentTime + d); o.stop(ctx.currentTime + d + 0.22);
+      });
+    } catch (e) { /* sin sonido */ }
+  }
+  function avisar(titulo, texto) {
+    pitido();
+    if (!CFG.avisoLlegada) return;
+    try {
+      if (typeof GM_notification === 'function') GM_notification({ title: titulo, text: texto, timeout: 15000, onclick: () => { window.focus(); location.href = 'index.php?a=warehouse'; } });
+    } catch (e) { console.error('[LTH]', e); }
+  }
+  // Cada segundo: título de la pestaña y avisos (una sola pestaña avisa: se marca en Tampermonkey)
+  function vigilarLlegadas() {
+    const original = document.title;
+    const tic = () => {
+      const l = store.get('llegadas', null);
+      if (!l) { if (document.title !== original) document.title = original; return; }
+      const ahora = Date.now();
+      const dest = l.destinos.length === 1 ? ` a ${l.destinos[0]}` : '';
+      if (ahora < l.t0) document.title = `⏳ ${mmss(l.t0 - ahora)}${l.t1 - l.t0 > 60000 ? `–${mmss(l.t1 - ahora)}` : ''} · ${original}`;
+      else if (ahora < l.t1) document.title = `🚚 llegando (${mmss(l.t1 - ahora)}) · ${original}`;
+      else document.title = `✅ Llegados · ${original}`;
+      if (ahora >= l.t0 && !l.avisadoPrimero && l.t1 - l.t0 > 60000) {
+        store.set('llegadas', { ...l, avisadoPrimero: true });
+        avisar('LogiTycoon: primeros camiones', `Empiezan a llegar${dest}. El último, en ${mmss(l.t1 - ahora)}.`);
+      }
+      if (ahora >= l.t1 && !store.get('llegadas', {}).avisadoTodos) {
+        store.set('llegadas', { ...store.get('llegadas', l), avisadoTodos: true, avisadoPrimero: true });
+        avisar('LogiTycoon: camiones llegados', `Han llegado los ${l.n} camiones${dest}.`);
+      }
+    };
+    tic();
+    setInterval(tic, 1000);
+  }
+
   // ===== Arranque =====
   try {
     if (continuarTrasVenta()) return;
     panel(); // siempre visible, para tener a mano «⚙ Ajustes»
     mostrarNovedades();
+    vigilarLlegadas();
     setTimeout(() => { try { comprobarPagina(); } catch (e) { fallo('esta página', e); } }, 2500);
     if (pagina === 'contracts' || pagina === 'utilities') guardarContratos();
     if (volverARefinerias()) return;
