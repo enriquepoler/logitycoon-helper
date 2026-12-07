@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.50
+// @version      0.51
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -726,7 +726,10 @@
     const t = doc.body.textContent.replace(/\s+/g, ' ');
     const dep = t.match(/Combustible: ([\d.]+) ?\/ ?([\d.]+) L/);
     const gasto = num((t.match(/Combustible € ?[\d.,]+ ([\d.]+) L/) || [])[1]);
-    return dep && isFinite(gasto) ? { lleva: num(dep[1]), cabe: num(dep[2]), gasto } : null;
+    if (!dep || !isFinite(gasto)) return null;
+    // Si el camión está repostando, la página aún enseña lo de antes: acabará con el depósito lleno
+    const repostando = /Repostando/.test(t.slice(t.indexOf('Combustible:'), t.indexOf('Combustible:') + 300));
+    return { lleva: repostando ? num(dep[2]) : num(dep[1]), cabe: num(dep[2]), gasto, repostando };
   }
   function apuntarCombustible(n, c) {
     if (!c) return;
@@ -1092,7 +1095,7 @@
     const gasto = num((textoPag.match(/Combustible € ?[\d.,]+ ([\d.]+) L/) || [])[1]);
     const llevaL = deposito ? num(deposito[1]) : NaN;
     const sinCombustible = (fase === 'Aceptado' || fase === 'Cargado') && isFinite(llevaL) && isFinite(gasto) && llevaL < gasto;
-    if (deposito && isFinite(gasto)) apuntarCombustible(actual, { lleva: llevaL, cabe: num(deposito[2]), gasto });
+    apuntarCombustible(actual, combustibleDeCarga(document));
     let avisadoCombustible = false;
     if (isFinite(llevaL) && isFinite(gasto) && (fase === 'Aceptado' || fase === 'Cargado')) {
       nota(sinCombustible
@@ -2609,6 +2612,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.51': 'Combustible antes de conducir: un camión que está repostando cuenta como lleno (antes podía darlo por vacío).',
     '0.50': 'Vuelta desde el Almacén: si el juego frena una acción por ir demasiado rápido, se reintenta sola (hasta 2 veces) en vez de quedar en rojo; las acciones van algo más espaciadas.',
     '0.49': 'Vuelta desde el Almacén: antes de mandar a conducir se comprueba que el camión lleva combustible para todo el viaje; si no llega, no sale (fila naranja) y te avisa para repostar.',
     '0.48': 'Vuelta desde el Almacén: el Espacio hace la acción de la siguiente carga sin abrir su página (descargar, terminar, conducir; en las aceptadas, un Espacio asigna empleado, camión y remolque y otro carga). O abre la carga, S la salta.',
