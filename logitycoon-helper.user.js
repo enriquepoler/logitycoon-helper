@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.39
+// @version      0.40
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -1537,11 +1537,25 @@
   function balancePorCiudad({ camiones, personal, cargas }, extra = {}) {
     const b = {};
     const de = (x) => (b[x] = b[x] || { aqui: 0, llegan: 0, camioneros: 0, mozos: 0, aceptadas: 0 });
-    // En su ciudad y sin carga entre manos (Nada, Repostando, Reparando…) = disponible ahí; lo que carga, descarga
-    // o conduce ya cuenta por su carga, en el destino
-    const ocupado = (c) => c.loc === 'En camino' || ['Cargando', 'Descargando', 'Conduciendo'].includes(c.acc);
+    // Camión en su ciudad: cuenta ahí salvo que esté en carretera o cargando (ese ya cuenta por su carga, en el destino).
+    // Los que han llegado y aún no has descargado ya salen en su ciudad en el garaje: no se cuentan otra vez.
+    const ocupado = (c) => c.loc === 'En camino' || c.acc === 'Cargando';
     camiones.filter((c) => c.loc && !ocupado(c)).forEach((c) => de(c.loc).aqui++);
-    cargas.filter((c) => EN_CAMINO.includes(c.estado) && c.destino).forEach((c) => { de(c.destino).llegan++; de(c.destino).camioneros++; });
+    // Llegando: solo las cargas cuyo camión aún no está en el destino
+    const ENRUTA = ['Cargando', 'Cargado', 'Conduciendo'];
+    cargas.filter((c) => ENRUTA.includes(c.estado) && c.destino).forEach((c) => { de(c.destino).llegan++; de(c.destino).camioneros++; });
+    // Un camión «Cargado» espera en su origen sin acción: el garaje lo da por libre allí, pero ya va hacia el destino
+    cargas.filter((c) => c.estado === 'Cargado' && c.origen && b[c.origen]?.aqui > 0).forEach((c) => { b[c.origen].aqui--; });
+    // Si un camión llega entre la lectura del garaje y la del almacén, saldría dos veces: nunca más camiones de los que tienes
+    const total = camiones.length;
+    let sobra = Object.values(b).reduce((a, v) => a + v.aqui + v.llegan, 0) - total;
+    Object.values(b).sort((p, q) => q.llegan - p.llegan).forEach((v) => { const q = Math.min(sobra, v.llegan); if (q > 0) { v.llegan -= q; v.camioneros -= q; sobra -= q; } });
+    // Y al revés: un camión que acaba de llegar puede salir aún «En camino» en el garaje con su carga ya «Llegado»:
+    // los que falten se ponen en la ciudad a la que han llegado
+    if (sobra < 0) {
+      const llegada = cargas.find((c) => ['Llegado', 'Descargando', 'Descargado'].includes(c.estado) && c.destino);
+      if (llegada) { de(llegada.destino).llegan += -sobra; de(llegada.destino).camioneros += -sobra; }
+    }
     personal.filter((e) => e.acc === 'Nada').forEach((e) => { if (e.rol === 'Camionero') de(e.loc).camioneros++; else if (e.rol === 'Empleado') de(e.loc).mozos++; });
     cargas.filter((c) => c.estado === 'Aceptado' && c.origen).forEach((c) => de(c.origen).aceptadas++);
     Object.entries(extra).forEach(([x, n]) => { de(x).aceptadas += n; });
@@ -2201,6 +2215,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.40': 'Camiones por ciudad: ya no cuenta dos veces los camiones que han llegado sin descargar (ni el que llega justo mientras se lee).',
     '0.39': 'Ronda encadenada con el Espacio (Almacén → cargas → Almacén / Estación → Viajes → Almacén), mejores bloques de viajes por ruta, panel plegado en una línea que se abre al pasar el ratón, y Refinerías/Estaciones de la corporación detectadas al cambiar de pestaña.',
     '0.38': 'Cuenta atrás en la pestaña y aviso (notificación y sonido) cuando llegan los camiones; en Rellenar crudo, sin pendientes el Espacio vuelve a Refinerías.',
     '0.37': 'Inicio: los camiones que puedes comprar cuentan los niveles de garaje y almacén que hacen falta; el resumen se actualiza tras rellenar o transportar en las refinerías.',
