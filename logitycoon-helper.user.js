@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.42
+// @version      0.43
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -72,6 +72,7 @@
     refineriaOtroPais: false,     // si su estación está llena, ¿proponer llevarlo a otro país (+2.700 €)?
     crudoMaxEurL: 0,
     colchonDias: 2,
+    rondaEncadenada: false,       // al acabar las cargas, seguir a Almacén/Estación y de la Estación a Viajes
     avisoLlegada: true,           // notificación (y sonido) cuando llegan los camiones que van conduciendo
     sonidoLlegada: true,               // Inicio: días de gastos fijos que quieres guardar antes de comprar camiones              // Rellenar refinerías: saltar países con el crudo por encima de este precio (0 = sin límite)
     costeRenovarExtra: 0,         // € que vale tu tiempo por renovar cada camión
@@ -96,6 +97,7 @@
     ['refineriaOtroPais', 'Refinerías: incluir llevarlo a otro país si su estación está llena (+2.700 €)', 'check'],
     ['crudoMaxEurL', 'Rellenar refinerías: precio máximo del crudo en €/L (0 = sin límite)', 'number'],
     ['colchonDias', 'Días de gastos fijos a guardar antes de comprar camiones', 'number'],
+    ['rondaEncadenada', 'Al acabar las cargas, seguir con Espacio a Almacén/Estación de servicio y de ahí a Viajes', 'check'],
     ['avisoLlegada', 'Avisar con una notificación cuando lleguen los camiones', 'check'],
     ['sonidoLlegada', 'Sonido al llegar los camiones', 'check'],
     ['costeRenovarExtra', 'Valor de tu tiempo por renovar cada camión (€)', 'number'],
@@ -626,6 +628,17 @@
     const orden = i < 0 ? cargas : [...cargas.slice(i + 1), ...cargas.slice(0, i)];
     const cand = orden.filter((c) => esPendiente(c) && c.n !== actual && !saltar[c.n]);
     if (fase && cand.some((c) => c.estado === fase)) return cand.find((c) => c.estado === fase);
+    // Acabado el bloque: si hay cargas «de paso» hacia una fase más avanzada que lo que queda pendiente
+    // (Descargando → Descargado, Cargando → Cargado), toca esperar a la primera de ellas, no saltar a otro bloque.
+    // Se coge la primera en el orden del almacén: es la que empezó antes y antes acabará.
+    const DE_PASO = { Descargando: 'Descargado', Cargando: 'Cargado' };
+    const rango = (f) => { const i = CFG.ordenFases.indexOf(f); return i < 0 ? 99 : i; };
+    const mejorPendiente = Math.min(...cand.map((c) => rango(c.estado)), 99);
+    const enPaso = cargas.filter((c) => DE_PASO[c.estado] && c.n !== actual && rango(DE_PASO[c.estado]) < mejorPendiente);
+    if (enPaso.length) {
+      const mejor = Math.min(...enPaso.map((c) => rango(DE_PASO[c.estado])));
+      return { ...enPaso.find((c) => rango(DE_PASO[c.estado]) === mejor), esperando: true };
+    }
     for (const f of CFG.ordenFases) { const c = cand.find((x) => x.estado === f); if (c) return c; }
     return cand[0];
   }
@@ -782,7 +795,7 @@
     const r = store.get('ronda', null);
     if (r && Date.now() - r.t < 3 * 60 * 1000) {
       const s = elegirSiguiente(r.cargas, actual, fase);
-      if (s) return s;
+      if (s && s.estado === fase) return s; // para cambiar de fase hace falta el estado real: se relee
     }
     const cargas = leerCargas(await cargarDoc('index.php?a=warehouse'));
     guardarRonda(cargas);
@@ -800,6 +813,14 @@
     const accion = botonAccionPrincipal();
     // Si esta página ya no está en una fase pendiente (p. ej. «Descargando»), sigue el bloque en el que estabas
     actualizarEnRonda(actual, fase);
+    // Ficha «de paso» (descargando, cargando…): el juego la actualiza por dentro al acabar, y el script no se
+    // enteraría; se vigila el estado y, cuando cambia, se recarga entera para seguir con Espacio
+    const enPaso = /^(Descargando|Cargando|\d{2}:\d{2}:\d{2})$/.test(fase);
+    if (enPaso) {
+      nota('⏳ <b>Esperando</b> a que termine: la ficha se actualiza sola y luego sigues con <b>Espacio</b>');
+      const leerEstado = () => (document.body.textContent.replace(/\s+/g, ' ').match(/Carga #\d+ (\S+)/) || [])[1] || '';
+      setInterval(() => { const e = leerEstado(); if (e && e !== fase && !/^\d{2}:/.test(e)) location.reload(); }, 1000);
+    }
     const faseBusca = esPendiente({ estado: fase }) ? fase : faseRonda();
     // ¿Falta camión, remolque o empleado en origen? Entonces esta carga se salta y no bloquea la ronda
     const faltaRecurso = fase === 'Aceptado' ? ASIGNACIONES.filter((a) => {
@@ -840,17 +861,19 @@
     );
     // Ronda encadenada: sin cargas pendientes, tras cargar o mandar a conducir → Almacén (apunta las llegadas);
     // tras descargar o terminar → Estación de servicio (y de ahí a Viajes)
-    const finRonda = () => (['Llegado', 'Descargado'].includes(faseRonda())
-      ? { url: 'index.php?a=fuelstation', txt: 'Ronda hecha ✓ → Estación de servicio' }
-      : { url: 'index.php?a=warehouse', txt: 'Ronda hecha ✓ → Almacén' });
+    const finRonda = () => (!CFG.rondaEncadenada ? { url: null, txt: 'No quedan pendientes ✓' }
+      : ['Llegado', 'Descargado'].includes(faseRonda())
+        ? { url: 'index.php?a=fuelstation', txt: 'Ronda hecha ✓ → Estación de servicio' }
+        : { url: 'index.php?a=warehouse', txt: 'Ronda hecha ✓ → Almacén' });
     const sig = boton('Siguiente pendiente →', async (b) => {
       b.textContent = 'Buscando…';
       const s = await siguientePendiente(actual, faseBusca);
       if (s) location.href = `index.php?a=freight&n=${s.n}`;
-      else location.href = finRonda().url;
+      else if (finRonda().url) location.href = finRonda().url;
+      else b.textContent = finRonda().txt;
     });
     siguientePendiente(actual, faseBusca).then((s) => {
-      sig.textContent = s ? `Siguiente: #${s.numero} ${s.estado} →` : finRonda().txt;
+      sig.textContent = s ? (s.esperando ? `Esperar a #${s.numero} (${s.estado.toLowerCase()}) →` : `Siguiente: #${s.numero} ${s.estado} →`) : finRonda().txt;
       precargar(s ? `index.php?a=freight&n=${s.n}` : finRonda().url);
     });
 
@@ -880,7 +903,9 @@
           if (!nueva || nueva === fase) { location.reload(); return; }
           actualizarEnRonda(actual, nueva);
           const s = await siguientePendiente(actual, faseBusca);
-          location.href = s ? `index.php?a=freight&n=${s.n}` : finRonda().url;
+          if (s) location.href = `index.php?a=freight&n=${s.n}`;
+          else if (finRonda().url) location.href = finRonda().url;
+          else location.reload();
         } catch (e) { location.reload(); }
       }, 300));
       else refrescarTrasAjax();
@@ -897,6 +922,7 @@
       else if (k === 'd') accionPrincipal();
       else if (k === 'n') sig.click();
       else if (e.code === 'Space') {
+        if (enPaso) { e.preventDefault(); return; } // esperando a que acabe: nada que hacer todavía
         if (bloqueada) { sig.click(); e.preventDefault(); return; }
         const falta = ASIGNACIONES.find((x) => pendienteAsignar(x));
         const todo = CFG.premium && botonPorTexto(/^Asignar todo$/);
@@ -980,7 +1006,7 @@
       const k = e.key.toLowerCase();
       if (k in FUENTES) repostar(k);
       // Ronda: sin camiones por repostar ni más páginas, el Espacio lleva a Viajes a coger el siguiente bloque
-      else if (e.code === 'Space') { if (!repostar(CFG.fuentePorDefecto) && !paginaSiguiente()) location.href = 'index.php?a=trips'; }
+      else if (e.code === 'Space') { if (!repostar(CFG.fuentePorDefecto) && !paginaSiguiente() && CFG.rondaEncadenada) location.href = 'index.php?a=trips'; }
       else if (k === 's') { const sig = porRepostar(leerFilas())[0]; if (sig) { saltados.add(sig.id); pintar(true); } }
       else if (k === 'n') paginaSiguiente();
       else return;
@@ -2252,6 +2278,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.43': 'Cargas: al acabar un bloque te lleva a la primera que está descargando/cargando y espera a que termine (ya no salta a otro bloque). La ronda hasta Estación y Viajes pasa a ser un ajuste (desactivado).',
     '0.42': 'Contratar en serie con Espacio (tipo y ciudad recordados, objetivo de reemplazos por jubilación y licencias después); en Empleados, cuántos se jubilan en 3 días por puesto. Cargas: se evita el refresco del juego al pasar a la siguiente.',
     '0.41': 'Cargas más rápidas: la siguiente ficha se precarga por detrás, y tras cargar/conducir/descargar/terminar pasas directamente a la siguiente sin recargar la actual.',
     '0.40': 'Camiones por ciudad: ya no cuenta dos veces los camiones que han llegado sin descargar (ni el que llega justo mientras se lee).',
