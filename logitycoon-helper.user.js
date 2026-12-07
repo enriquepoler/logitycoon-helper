@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.47
+// @version      0.48
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -68,6 +68,7 @@
     kmPorDia: 2350,               // km por camión al día, para el aviso de renovación
     edadJubilacion: 65,           // edad a la que se jubilan los empleados (aviso de jubilaciones)
     paisesCombustible: 'auto',    // países cuyo depósito de la corporación se vigila (separados por comas) · «auto» = donde están tus camiones
+    modoLista: true,              // hacer la vuelta desde el Almacén, sin abrir cada carga
     repostarAntesDeDescargar: true, // al ir a empezar a descargar, si hay camiones por repostar, ir antes a la Estación de servicio
     transporteCombustible: 'inmediata', // refinería → estación: 'defecto' (3 h), 'rapida' (45 min) o 'inmediata'
     refineriaOtroPais: false,     // si su estación está llena, ¿proponer llevarlo a otro país (+2.700 €)?
@@ -94,6 +95,7 @@
     ['kmPorDia', 'Km por camión al día (aviso de renovación)', 'number'],
     ['edadJubilacion', 'Edad de jubilación de los empleados', 'number'],
     ['paisesCombustible', 'Países a vigilar del combustible de la corporación (separados por comas; «auto» = donde están tus camiones)', 'text'],
+    ['modoLista', 'Vuelta desde el Almacén: el Espacio hace la acción de la siguiente carga sin abrirla', 'check'],
     ['repostarAntesDeDescargar', 'Antes de empezar a descargar, si hay camiones por repostar, ir primero a la Estación de servicio', 'check'],
     ['transporteCombustible', 'Velocidad al transportar combustible de refinería a estación', 'select', ['inmediata', 'rapida', 'defecto']],
     ['refineriaOtroPais', 'Refinerías: incluir llevarlo a otro país si su estación está llena (+2.700 €)', 'check'],
@@ -668,6 +670,171 @@
     return esperar('Cargando') || cand[0];
   }
 
+  // ===== 2b. Vuelta desde el Almacén: cada Espacio hace la acción de la siguiente carga sin abrir su página =====
+  // Son las mismas llamadas que hacen los botones de la carga (ajax/freight_*.php con el token de la sesión).
+  // Aceptado: un Espacio asigna lo que falte (empleado, camión, remolque, como «Asignar todo») y otro la carga.
+  const ACCION_LISTA = {
+    Llegado: { php: 'freight_unloading', txt: 'descargar', despues: 'Descargando' },
+    Descargado: { php: 'freight_finish', txt: 'terminar', despues: 'Terminado' },
+    Cargado: { php: 'freight_driving', txt: 'conducir', despues: 'Conduciendo' },
+  };
+  const ASIGNAR_PHP = { Empleados: 'freight_autowhemployee', 'Camión': 'freight_autotruck', Remolque: 'freight_autotrailer' };
+  // Llamada a una acción del juego, al mismo ritmo que las lecturas (no más de una cada 450 ms)
+  function llamarJuego(php, datos) {
+    const turno = colaLecturas.then(async () => {
+      const falta = RITMO_MS - (Date.now() - store.get('ultimaLectura', 0));
+      if (falta > 0) await new Promise((ok) => setTimeout(ok, Math.min(falta, RITMO_MS)));
+      store.set('ultimaLectura', Date.now());
+      const url = `ajax/${php}.php?` + new URLSearchParams(datos).toString();
+      // Sin la cabecera de las llamadas de jQuery, el juego contesta «¡Solicitud no válida!»
+      return fetch(url, { credentials: 'same-origin', cache: 'no-store', headers: { 'X-Requested-With': 'XMLHttpRequest' } }).then((r) => r.text());
+    });
+    colaLecturas = turno.catch(() => {});
+    return turno;
+  }
+  // La respuesta del juego es un trozo de HTML para su «#status». Bien: «reloadPage()» a secas (o un aviso
+  // «Success»); mal: deja el aviso en localStorage.setItem("Error"/"Warning", "texto") o pinta una alerta roja
+  const textoRespuesta = (html) => {
+    const m = String(html).match(/setItem\(\s*["'](?:Error|Warning|Info)["']\s*,\s*["']([^"']+)["']/);
+    if (m) return m[1];
+    const d = new DOMParser().parseFromString(`<div>${html}</div>`, 'text/html');
+    d.querySelectorAll('script').forEach((x) => x.remove());
+    return d.body.textContent.replace(/\s+/g, ' ').trim();
+  };
+  const respuestaMala = (html) => /setItem\(\s*["'](Error|Warning)["']|alert-(danger|warning)|toastr\.(error|warning)/i.test(html);
+  function apuntarRespuesta(php, html) {
+    const r = store.get('respuestasJuego', []);
+    r.unshift({ php, t: Date.now(), html: String(html).slice(0, 400) });
+    store.set('respuestasJuego', r.slice(0, 15));
+  }
+  async function tokenJuego(doc) {
+    const desde = (d) => ((d.documentElement?.innerHTML || '').match(/token:\s*"([^"]+)"/) || [])[1];
+    const t = doc && desde(doc);
+    if (t) { store.set('tokenJuego', t); return t; }
+    return store.get('tokenJuego', null);
+  }
+  function vueltaDesdeLista(cargas) {
+    const saltadasAqui = new Set();
+    const info = nota('');
+    let ocupado = false, actual = null, espera = null;
+    const marcar = (c, txt, color) => {
+      c.fila.style.background = color;
+      let b = c.fila.querySelector('.lth-lista');
+      if (!b) { b = document.createElement('div'); b.className = 'lth-lista'; b.style.cssText = 'font-size:11px;font-weight:600'; c.fila.cells[0]?.appendChild(b); }
+      b.textContent = txt;
+    };
+    const elegir = () => {
+      const s = elegirSiguiente(cargas.filter((c) => !saltadasAqui.has(c.n)), actual, faseRonda());
+      cargas.forEach((c) => { c.fila.style.outline = ''; });
+      clearTimeout(espera);
+      if (!s) { info.innerHTML = '<span class="lth-ok">No quedan cargas pendientes ✓</span>'; return null; }
+      const c = cargas.find((x) => x.n === s.n);
+      c.fila.style.outline = '3px solid #3b82f6';
+      c.fila.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      if (s.esperando) {
+        // Esperar a la que está descargando o cargando: el Almacén se recarga solo cuando acaba su tiempo
+        const tiempo = (c.fila.textContent.match(/(\d{2}):(\d{2}):(\d{2})/) || []).slice(1).map(Number);
+        const ms = tiempo.length ? ((tiempo[0] * 60 + tiempo[1]) * 60 + tiempo[2]) * 1000 + 3000 : 20000;
+        espera = setTimeout(() => location.reload(), Math.max(5000, Math.min(ms, 30 * 60 * 1000)));
+        info.innerHTML = `⏳ Esperando a <b>#${c.numero}</b> (${c.estado.toLowerCase()})${tiempo.length ? ` · ${c.fila.textContent.match(/\d{2}:\d{2}:\d{2}/)[0]}` : ''}<br><span class="lth-dim">La lista se recarga sola al acabar · Espacio = recargar ya</span>`;
+        return { c, esperando: true };
+      }
+      const acc = c.estado === 'Aceptado' ? (c.asignada ? 'cargar' : 'asignar empleado, camión y remolque') : ACCION_LISTA[c.estado]?.txt;
+      info.innerHTML = `<b>Espacio</b>: ${acc} <b>#${c.numero}</b> (${c.estado}${c.origen ? ` · ${c.origen}` : ''})<br><span class="lth-dim">O abrir la carga · S saltarla</span>`;
+      return { c };
+    };
+    let sig = elegir();
+    // Antes de empezar a descargar, repostar (igual que al abrir las cargas)
+    let repostarUrl = null;
+    if (sig && !sig.esperando) repostarAntes(sig.c, null).then((r) => {
+      if (!r) return;
+      repostarUrl = r.url;
+      info.innerHTML = `<b>Espacio</b>: ${r.txt}<br><span class="lth-dim">Después vuelves aquí a descargar · O abrir la carga · S saltar el repostaje</span>`;
+    });
+    async function hacer(c) {
+      const fase = c.estado;
+      const tok = await tokenJuego(null);
+      if (fase === 'Aceptado' && !c.asignada) {
+        // Se lee la carga para saber qué falta asignar y si hay de todo disponible en el origen
+        const doc = await cargarDoc(`index.php?a=freight&n=${c.n}`);
+        const token = await tokenJuego(doc);
+        const falta = [], sinStock = [];
+        ASIGNACIONES.forEach((a) => {
+          const b = [...doc.querySelectorAll('button[onclick]')].find((x) => a.re.test(x.getAttribute('onclick')));
+          if (!b) return; // ya asignado
+          if (/(^|\D)0\s+Disponible/.test(tarjetaDe(b, a.nombre).textContent)) sinStock.push(a.nombre);
+          else falta.push(a.nombre);
+        });
+        if (sinStock.length) {
+          store.set('sinRecursos', { ...sinRecursos(), [c.n]: { t: Date.now(), falta: sinStock.join(' + ') } });
+          return { ok: false, txt: `sin ${sinStock.join(' ni ').toLowerCase()} libre`, saltar: true };
+        }
+        for (const nombre of falta) {
+          const html = await llamarJuego(ASIGNAR_PHP[nombre], { n: c.n, token });
+          apuntarRespuesta(ASIGNAR_PHP[nombre], html);
+          if (respuestaMala(html)) return { ok: false, txt: `${nombre}: ${textoRespuesta(html) || 'no se pudo'}` };
+        }
+        c.asignada = true;
+        // Combustible del camión frente al viaje (lo que ya avisaba la página de la carga)
+        const t = doc.body.textContent.replace(/\s+/g, ' ');
+        const dep = t.match(/Combustible: ([\d.]+) ?\/ ?([\d.]+) L/);
+        const gasto = num((t.match(/Combustible € ?[\d.,]+ ([\d.]+) L/) || [])[1]);
+        return { ok: true, txt: 'asignada ✓' + (dep && isFinite(gasto) && num(dep[1]) < gasto ? ' · ⛽ no llega sin repostar' : ''), nuevo: 'Aceptado' };
+      }
+      const php = fase === 'Aceptado' ? 'freight_loading' : ACCION_LISTA[fase]?.php;
+      if (!php) return { ok: false, txt: 'no sé qué hacer en este estado' };
+      if (!tok) await tokenJuego(await cargarDoc(`index.php?a=freight&n=${c.n}`));
+      const html = await llamarJuego(php, { f: c.n, token: store.get('tokenJuego', '') });
+      apuntarRespuesta(php, html);
+      if (respuestaMala(html)) return { ok: false, txt: textoRespuesta(html) || 'el juego no lo ha aceptado' };
+      return { ok: true, txt: `${fase === 'Aceptado' ? 'cargando' : ACCION_LISTA[fase].despues.toLowerCase()} ✓`, nuevo: fase === 'Aceptado' ? 'Cargando' : ACCION_LISTA[fase].despues };
+    }
+    async function espacio() {
+      if (ocupado) return;
+      if (repostarUrl) { store.set('repostarParaDescargar', Date.now()); location.href = repostarUrl; return; }
+      if (!sig) return;
+      if (sig.esperando) { location.reload(); return; }
+      const c = sig.c;
+      ocupado = true;
+      marcar(c, '…', '#e5e7eb');
+      try {
+        const fase = c.estado;
+        const r = await hacer(c);
+        if (r.ok) {
+          if (esPendiente({ estado: fase })) store.set('faseRonda', fase);
+          if (fase === 'Llegado' || fase === 'Descargado') store.set('sinRecursos', {});
+          if (r.nuevo) c.estado = r.nuevo;
+          marcar(c, r.txt, '#dcfce7');
+          guardarRonda(cargas);
+          if (c.estado !== 'Aceptado') actual = c.n; // tras asignar, la misma carga sigue (falta cargarla)
+        } else {
+          marcar(c, `✗ ${r.txt}`, '#fee2e2');
+          saltadasAqui.add(c.n);
+          actual = c.n;
+        }
+      } catch (e) {
+        console.error('[LTH]', e);
+        marcar(c, '✗ error de conexión: ábrela', '#fee2e2');
+        saltadasAqui.add(c.n);
+      }
+      ocupado = false;
+      sig = elegir();
+      if (sig && !sig.esperando && sig.c.estado === 'Llegado') {
+        repostarAntes(sig.c, faseRonda()).then((r) => { if (r) { repostarUrl = r.url; info.innerHTML = `<b>Espacio</b>: ${r.txt}`; } });
+      }
+    }
+    document.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
+      const k = e.key.toLowerCase();
+      if (e.code === 'Space') espacio();
+      else if (k === 'o' && sig) location.href = `index.php?a=freight&n=${sig.c.n}`;
+      else if (k === 's' && repostarUrl) { repostarUrl = null; sig = elegir(); }
+      else if (k === 's' && sig && !sig.esperando) { saltadasAqui.add(sig.c.n); marcar(sig.c, 'saltada', ''); actual = sig.c.n; sig = elegir(); }
+      else return;
+      e.preventDefault();
+    });
+  }
+
   function mejorarAlmacen() {
     const cargas = leerCargas(document);
     guardarRonda(cargas);
@@ -680,7 +847,8 @@
     const pendientes = cargas.filter(esPendiente);
     nota(Object.entries(cuenta).map(([k, v]) => (esPendiente({ estado: k })
       ? `<b>${k}: ${v}</b> <span class="lth-dim">← te esperan</span>` : `<span class="lth-dim">${k}: ${v}</span>`)).join('<br>'));
-    if (pendientes.length) {
+    if (CFG.modoLista) vueltaDesdeLista(cargas);
+    else if (pendientes.length) {
       const primera = elegirSiguiente(cargas, null, faseRonda()) || pendientes[0];
       // Espacio en el Almacén abre la primera carga que te espera (o, si vas a descargar y hay camiones
       // por repostar, primero la Estación de servicio)
@@ -1952,7 +2120,7 @@
     ['Espacio ×2', 'Si la ciudad de salida ya está completa, el primero avisa y el segundo acepta igual; si TODO está completo, el segundo te lleva al Almacén (Enter acepta igual)'], ['Clic en la fila', 'Marcar ese viaje']];
   const ATAJOS = {
     trips: VIAJES_ATAJOS, trips_all: VIAJES_ATAJOS, concernfreights: VIAJES_ATAJOS,
-    warehouse: [['Espacio', 'Abrir la primera carga que te espera']],
+    warehouse: [['Espacio', 'Hacer la acción de la siguiente carga (o abrirla, sin la vuelta desde el Almacén)'], ['O', 'Abrir la carga marcada'], ['S', 'Saltar la carga marcada (o el repostaje)']],
     freight: [['1', 'Asignar empleados'], ['2', 'Asignar camión'], ['3', 'Asignar remolque'], ['A', 'Asignar todo (premium)'],
       ['D', 'Acción principal: cargar, conducir, descargar, terminar'], ['N', 'Siguiente carga pendiente (mismo bloque)'],
       ['Espacio', 'El siguiente paso que falte; si el combustible no llega, el primero solo avisa; sin más cargas, sigue la ronda (Almacén o Estación)']],
@@ -2393,6 +2561,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.48': 'Vuelta desde el Almacén: el Espacio hace la acción de la siguiente carga sin abrir su página (descargar, terminar, conducir; en las aceptadas, un Espacio asigna empleado, camión y remolque y otro carga). O abre la carga, S la salta.',
     '0.47': 'Garaje → Neumáticos: el Espacio vende los gastados uno tras otro (antes solo vendía el primero).',
     '0.46': 'Neumáticos camión a camión: tras montar el juego, el juego te lleva a la ficha del camión; desde ahí ahora se abre solo el siguiente.',
     '0.45': 'Neumáticos camión a camión: en Garaje, «Cambiar gastados camión a camión» abre el primero; en su página de Cambiar, Espacio monta el mejor juego del tipo que toca y pasa al siguiente (salta los que ya están bien). En Garaje → Neumáticos, Espacio vende el juego más gastado.',
