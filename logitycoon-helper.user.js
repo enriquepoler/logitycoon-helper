@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.63
+// @version      0.64
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -962,6 +962,15 @@
         repostarAntes(sig.c, faseRonda()).then((r) => { if (r) { repostarUrl = r.url; info.innerHTML = `<b>Espacio</b>: ${r.txt}`; } });
       }
     }
+    // Buscar cansados a mano (botón o Z): luego cada Espacio duerme a uno
+    const buscarCansados = async () => {
+      if (ocupado) return;
+      info.innerHTML = '😴 Buscando camioneros cansados…';
+      try { cansados = await camionerosCansados(true); } catch (e) { cansados = []; }
+      if (cansados.length) pintarDormir();
+      else { info.innerHTML = `😴 Ningún camionero parado por debajo del ${CFG.dormirBajoPct} %`; setTimeout(() => { sig = elegir(); }, 2500); }
+    };
+    boton('😴 Dormir camioneros cansados (Z)', buscarCansados).classList.add('lth-sec');
     document.addEventListener('keydown', (e) => {
       if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
       const k = e.key.toLowerCase();
@@ -969,7 +978,7 @@
       else if (k === 'o' && sig) location.href = `index.php?a=freight&n=${sig.c.n}`;
       else if (k === 'r') location.reload();
       else if (k === 's' && cansados.length) { cansados = []; sig = elegir(); }
-      else if (k === 'z' && !ocupado) { camionerosCansados(true).then((l) => { cansados = l; if (l.length) { pintarDormir(); espacio(); } else info.innerHTML = '😴 Ningún camionero parado bajo el ' + CFG.dormirBajoPct + ' %'; }); }
+      else if (k === 'z') buscarCansados();
       else if (k === 's' && repostarUrl) { repostarUrl = null; sig = elegir(); }
       else if (k === 's' && sig && !sig.esperando) { saltadasAqui.add(sig.c.n); marcar(sig.c, 'saltada', ''); actual = sig.c.n; sig = elegir(); }
       else return;
@@ -2468,7 +2477,7 @@
     ['Espacio ×2', 'Si la ciudad de salida ya está completa, el primero avisa y el segundo acepta igual; si TODO está completo, el segundo te lleva al Almacén (Enter acepta igual)'], ['Clic en la fila', 'Marcar ese viaje']];
   const ATAJOS = {
     trips: VIAJES_ATAJOS, trips_all: VIAJES_ATAJOS, concernfreights: VIAJES_ATAJOS,
-    warehouse: [['Espacio', 'Hacer la acción de la siguiente carga (o abrirla, sin la vuelta desde el Almacén)'], ['O', 'Abrir la carga marcada'], ['S', 'Saltar la carga marcada (o el repostaje)'], ['R', 'Recargar el Almacén (también Espacio al final de la lista)']],
+    warehouse: [['Espacio', 'Hacer la acción de la siguiente carga (o abrirla, sin la vuelta desde el Almacén)'], ['O', 'Abrir la carga marcada'], ['S', 'Saltar la carga marcada (o el repostaje)'], ['R', 'Recargar el Almacén (también Espacio al final de la lista)'], ['Z', 'Buscar camioneros cansados; luego Espacio los duerme de uno en uno']],
     freight: [['1', 'Asignar empleados'], ['2', 'Asignar camión'], ['3', 'Asignar remolque'], ['A', 'Asignar todo (premium)'],
       ['D', 'Acción principal: cargar, conducir, descargar, terminar'], ['N', 'Siguiente carga pendiente (mismo bloque)'],
       ['Espacio', 'El siguiente paso que falte; si el combustible no llega, el primero solo avisa; sin más cargas, sigue la ronda (Almacén o Estación)']],
@@ -2915,6 +2924,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.64': 'Almacén: botón «😴 Dormir camioneros cansados (Z)» para buscarlos cuando quieras; luego cada Espacio duerme a uno.',
     '0.63': 'Traslados: ya no pide mozos en ciudades a las que solo llegan camiones (el mozo viaja con la carga); solo si hay enfermos o más camiones aparcados que mozos.',
     '0.62': 'Descanso: el tiempo de dormir es proporcional al cansancio (~1,85 s por cada % que falta con el premium); el aviso de cuándo despiertan usa ese cálculo.',
     '0.61': 'Descanso: antes de cargar o de conducir desde el Almacén, si hay camioneros parados por debajo del 70 % (ajustable), el Espacio los manda a dormir de uno en uno (como el «Dormir todo» de Premium); las aceptadas esperan a que despierten en vez de saltarse.',
