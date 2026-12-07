@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.54
+// @version      0.55
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -68,6 +68,7 @@
     kmPorDia: 2350,               // km por camión al día, para el aviso de renovación
     edadJubilacion: 65,           // edad a la que se jubilan los empleados (aviso de jubilaciones)
     paisesCombustible: 'auto',    // países cuyo depósito de la corporación se vigila (separados por comas) · «auto» = donde están tus camiones
+    ciudadSede: 'Valencia',       // ciudad de la sede (los camiones nuevos se entregan allí)
     modoLista: true,              // hacer la vuelta desde el Almacén, sin abrir cada carga
     repostarAntesDeDescargar: true, // al ir a empezar a descargar, si hay camiones por repostar, ir antes a la Estación de servicio
     transporteCombustible: 'inmediata', // refinería → estación: 'defecto' (3 h), 'rapida' (45 min) o 'inmediata'
@@ -95,6 +96,7 @@
     ['kmPorDia', 'Km por camión al día (aviso de renovación)', 'number'],
     ['edadJubilacion', 'Edad de jubilación de los empleados', 'number'],
     ['paisesCombustible', 'Países a vigilar del combustible de la corporación (separados por comas; «auto» = donde están tus camiones)', 'text'],
+    ['ciudadSede', 'Ciudad de la sede (para la ruta de vuelta a casa)', 'text'],
     ['modoLista', 'Vuelta desde el Almacén: el Espacio hace la acción de la siguiente carga sin abrirla', 'check'],
     ['repostarAntesDeDescargar', 'Antes de empezar a descargar, si hay camiones por repostar, ir primero a la Estación de servicio', 'check'],
     ['transporteCombustible', 'Velocidad al transportar combustible de refinería a estación', 'select', ['inmediata', 'rapida', 'defecto']],
@@ -1974,9 +1976,154 @@
   }
   // Bloques de viajes: como cada oferta se acepta una vez por camión, qué deja cada ruta con toda la flota disponible
   // en su ciudad de salida. Ordenadas por €/min (igual que la lista). Clic en una ruta: marcar ese viaje.
+  // ===== 1c. Ruta de vuelta a casa: encadenar viajes hasta la sede =====
+  // «Todos los viajes» enseña, por ciudad, los viajes que salen de ella (6 por tipo, se renuevan cada ~90 min)
+  // y cada uno se puede aceptar tantas veces como camiones. Se busca la cadena más corta en tramos hasta la sede.
+  const netoViaje = (pago, km) => pago - km * (CFG.combustibleEurL / CFG.kmPorLitro + mantKm() + CFG.camioneroEurKm) - CFG.fijoPorViaje;
+  const normCiudad = (x) => String(x || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+  // Ciudades de un país (nombre → id), guardadas para siempre
+  async function ciudadesDePais(pais) {
+    const todas = store.get('ciudades', {});
+    if (todas[pais]) return todas[pais];
+    const doc = await cargarDoc(`index.php?a=trips_all&t=${pais}`);
+    const out = {};
+    doc.querySelectorAll(`a[href*="a=trips_all&t=${pais}&city="]`).forEach((a) => {
+      out[normCiudad(a.textContent)] = { id: (a.getAttribute('href').match(/city=(\d+)/) || [])[1], nombre: a.textContent.trim() };
+    });
+    if (Object.keys(out).length) store.set('ciudades', { ...store.get('ciudades', {}), [pais]: out });
+    return out;
+  }
+  // País de una ciudad por su nombre: primero lo ya visto; si no, se buscan los países (una vez)
+  async function paisDeCiudad(nombre) {
+    const k = normCiudad(nombre);
+    const vistos = store.get('ciudades', {});
+    for (const [p, cs] of Object.entries(vistos)) if (cs[k]) return p;
+    const portada = await cargarDoc('index.php?a=trips_all');
+    const paises = [...new Set([...portada.querySelectorAll('a[href*="a=trips_all&t="]')].map((a) => (a.getAttribute('href').match(/t=(\d+)/) || [])[1]).filter(Boolean))];
+    for (const p of paises) {
+      if (vistos[p]) continue;
+      const cs = await ciudadesDePais(p);
+      if (cs[k]) return p;
+    }
+    return null;
+  }
+  // Viajes que salen de una ciudad (guardados 30 min)
+  async function viajesDesde(nombre, pais) {
+    const clave = `${pais}|${normCiudad(nombre)}`;
+    const cache = store.get('viajesCiudad', {});
+    if (cache[clave] && Date.now() - cache[clave].t < 30 * 60 * 1000) return cache[clave].viajes;
+    const c = (await ciudadesDePais(pais))[normCiudad(nombre)];
+    if (!c) return [];
+    const doc = await cargarDoc(`index.php?a=trips_all&t=${pais}&city=${c.id}`);
+    const viajes = [...doc.querySelectorAll('tr.selectable-trip, tr')].filter((r) => r.querySelector('input[name="freight[]"]')).map((r) => {
+      const celdas = [...r.cells];
+      const conBandera = celdas.find((x) => x.querySelector('img[src*="flags"]'));
+      return {
+        pago: num(celdas[1]?.textContent),
+        destino: conBandera?.textContent.trim() || '',
+        pais: ((conBandera?.querySelector('img[src*="flags"]')?.getAttribute('src') || '').match(/(\d+)\.png/) || [])[1],
+        km: num((r.textContent.match(/([\d.]+) km/) || [])[1]),
+        tipo: celdas[celdas.length - 1]?.textContent.trim() || '',
+      };
+    }).filter((v) => v.destino && isFinite(v.km));
+    const nuevo = Object.fromEntries(Object.entries(cache).filter(([, v]) => Date.now() - v.t < 30 * 60 * 1000));
+    nuevo[clave] = { t: Date.now(), viajes };
+    store.set('viajesCiudad', nuevo);
+    return viajes;
+  }
+  // Búsqueda: primero las ciudades que, según los viajes que salen de casa, están más cerca de casa
+  async function rutaACasa(origen, tipo, aviso) {
+    const casa = CFG.ciudadSede;
+    aviso('buscando el país de la sede…');
+    const paisCasa = await paisDeCiudad(casa);
+    if (!paisCasa) return { error: `No encuentro la ciudad «${casa}» en el juego (revisa el nombre en Ajustes)` };
+    const paisOrigen = origen.pais || await paisDeCiudad(origen.nombre);
+    if (!paisOrigen) return { error: `No encuentro la ciudad «${origen.nombre}»` };
+    aviso('leyendo distancias desde casa…');
+    // Distancia aproximada a casa = km de los viajes que salen de casa hacia esa ciudad (la carretera es la misma)
+    const dist = { [normCiudad(casa)]: 0 };
+    (await viajesDesde(casa, paisCasa)).forEach((v) => { const k = normCiudad(v.destino); dist[k] = Math.min(dist[k] ?? Infinity, v.km); });
+    const estimar = (nombre, pais) => dist[normCiudad(nombre)] ?? (pais === paisCasa ? 600 : 2500);
+    const cola = [{ nombre: origen.nombre, pais: paisOrigen, tramos: [], est: estimar(origen.nombre, paisOrigen) }];
+    const vistas = new Set();
+    let lecturas = 0;
+    while (cola.length && lecturas < 15) {
+      cola.sort((a, b) => a.tramos.length * 300 + a.est - (b.tramos.length * 300 + b.est));
+      const n = cola.shift();
+      const k = normCiudad(n.nombre);
+      if (vistas.has(k)) continue;
+      vistas.add(k);
+      aviso(`mirando viajes desde ${n.nombre}… (${lecturas + 1})`);
+      lecturas++;
+      const viajes = (await viajesDesde(n.nombre, n.pais)).filter((v) => v.tipo === tipo);
+      const directo = viajes.filter((v) => normCiudad(v.destino) === normCiudad(casa)).sort((a, b) => b.pago - a.pago)[0];
+      if (directo) return { tramos: [...n.tramos, { salida: n.nombre, ...directo }], lecturas };
+      if (n.tramos.length >= 3) continue;
+      viajes.forEach((v) => {
+        if (vistas.has(normCiudad(v.destino))) return;
+        cola.push({ nombre: v.destino, pais: v.pais, tramos: [...n.tramos, { salida: n.nombre, ...v }], est: estimar(v.destino, v.pais) });
+      });
+    }
+    return { error: `No he encontrado ruta a ${casa} en ${lecturas} ciudades (prueba más tarde: los viajes se renuevan cada ~90 min)` };
+  }
+  // En Viajes: botón para calcular la ruta y, si hay plan, marcar el tramo que toca
+  function panelVolverCasa(todas) {
+    let caja = document.getElementById('lth-casa');
+    if (!caja) { caja = nota(''); caja.id = 'lth-casa'; }
+    // Ciudad donde están tus camiones: la que más viajes tiene en esta lista
+    const cuenta = {};
+    todas.forEach((x) => { cuenta[x.f.salida] = (cuenta[x.f.salida] || 0) + 1; });
+    const origen = Object.entries(cuenta).sort((a, b) => b[1] - a[1])[0]?.[0];
+    if (origen && normCiudad(origen) === normCiudad(CFG.ciudadSede)) {
+      store.set('planCasa', null);
+      caja.innerHTML = `🏠 <span class="lth-ok">Ya estás en ${CFG.ciudadSede} ✓</span>`;
+      return;
+    }
+    const plan = store.get('planCasa', null);
+    const tipo = (() => { const c = {}; todas.forEach((x) => { c[x.f.tipo] = (c[x.f.tipo] || 0) + 1; }); return Object.entries(c).sort((a, b) => b[1] - a[1])[0]?.[0]; })();
+    const pintarPlan = () => {
+      const p = store.get('planCasa', null);
+      if (!p) return '';
+      const fil = todas.find((x) => p.tramos.some((t) => normCiudad(t.salida) === normCiudad(x.f.salida) && normCiudad(t.destino) === normCiudad(x.f.destino)));
+      const min = (t) => (CFG.minutosFijos * CFG.factorAcciones + t.km * CFG.minutosPorKm * CFG.factorConduccion);
+      return `<br>${p.tramos.map((t, i) => `${i + 1}) <b>${t.salida} → ${t.destino}</b> · ${fmt(t.km)} km · ${fmt(netoViaje(t.pago, t.km))} € · ~${Math.ceil(min(t))} min`).join('<br>')}` +
+        `<br><span class="lth-dim">Total ${fmt(p.tramos.reduce((a, t) => a + netoViaje(t.pago, t.km), 0))} € por camión</span>` +
+        (fil ? '<br><span class="lth-ok">Tramo disponible aquí: marcado (Enter acepta)</span>' : '');
+    };
+    caja.innerHTML = `🏠 <b>Volver a ${CFG.ciudadSede}</b>` + pintarPlan();
+    const b = document.createElement('button');
+    b.textContent = plan ? 'Recalcular ruta a casa' : 'Calcular ruta a casa';
+    b.style.cssText = 'display:block;margin-top:4px;background:#0ea5e9;color:#fff;border:0;border-radius:5px;padding:4px 8px;cursor:pointer';
+    const cancelar = document.createElement('button');
+    cancelar.textContent = 'Olvidar la ruta';
+    cancelar.style.cssText = 'display:block;margin-top:4px;background:#6b7280;color:#fff;border:0;border-radius:5px;padding:4px 8px;cursor:pointer';
+    cancelar.onclick = () => { store.set('planCasa', null); panelVolverCasa(todas); };
+    b.onclick = async () => {
+      if (!origen) return;
+      b.disabled = true;
+      const r = await rutaACasa({ nombre: origen }, tipo, (t) => { b.textContent = `🏠 ${t}`; });
+      if (r.error) { caja.innerHTML = `🏠 <span class="lth-mal">${r.error}</span>`; return; }
+      store.set('planCasa', { t: Date.now(), tramos: r.tramos });
+      panelVolverCasa(todas);
+      marcarTramoCasa(todas);
+    };
+    caja.appendChild(b);
+    if (plan) caja.appendChild(cancelar);
+  }
+  function marcarTramoCasa(todas) {
+    const p = store.get('planCasa', null);
+    if (!p) return;
+    const x = todas.find((y) => p.tramos.some((t) => normCiudad(t.salida) === normCiudad(y.f.salida) && normCiudad(t.destino) === normCiudad(y.f.destino)));
+    if (!x) return;
+    x.r.style.outline = '3px solid #0ea5e9';
+    x.radio.checked = true;
+    elegir(x.lista, x.radio);
+  }
+
   function bloquesViajes() {
     const todas = listas.flatMap((l) => l.filas.map((x) => ({ ...x, lista: l }))).filter((x) => x.f && x.f.salida && x.f.destino && isFinite(x.f.neto));
     if (!todas.length) return;
+    if (pagina === 'trips' && CFG.ciudadSede) { panelVolverCasa(todas); if (store.get('planCasa', null)) { marcarTramoCasa(todas); return; } }
     const b = balanceVivo ? balanceVivo() : null;
     const mejores = todas.map((x) => ({ ...x, cupo: b ? Math.max(0, cupoCiudad(b, x.f.salida)) : 0 }))
       .filter((x) => !b || x.cupo > 0)
@@ -2619,6 +2766,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.55': 'Ruta de vuelta a casa: en Viajes, «Calcular ruta a casa» busca la cadena de viajes (de tu tipo de remolque) más corta hasta la sede y marca el tramo que toca cada vez que entras en Viajes.',
     '0.54': 'Asignar y cargar desde el Almacén más rápido: acciones al ritmo de antes (450 ms) y una lectura menos (el combustible se mira al ir a conducir).',
     '0.53': 'Vuelta desde el Almacén: al final de la lista, Espacio recarga el Almacén (estados al día y reintento de las que fallaron); R recarga en cualquier momento.',
     '0.52': 'Vuelta desde el Almacén: en las aceptadas, un solo Espacio asigna empleado, camión y remolque y empieza a cargar.',
