@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.40
+// @version      0.41
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -739,6 +739,23 @@
     if (!b || hechos.has(a.tecla)) return null;
     return /\d+\s+Disponible/.test(tarjetaDe(b, a.nombre).textContent) ? b : null;
   }
+  // Pide al navegador que vaya cargando la página siguiente por detrás: al llegar a ella aparece casi al instante
+  function precargar(url) {
+    if (!url || document.querySelector(`[data-lth-precarga="${url}"]`)) return;
+    try {
+      if (HTMLScriptElement.supports && HTMLScriptElement.supports('speculationrules')) {
+        const sc = document.createElement('script');
+        sc.type = 'speculationrules';
+        sc.dataset.lthPrecarga = url;
+        sc.textContent = JSON.stringify({ prerender: [{ source: 'list', urls: [url], eagerness: 'immediate' }] });
+        document.head.appendChild(sc);
+      } else {
+        const l = document.createElement('link');
+        l.rel = 'prefetch'; l.href = url; l.dataset.lthPrecarga = url;
+        document.head.appendChild(l);
+      }
+    } catch (e) { /* sin precarga */ }
+  }
   function refrescarTrasAjax() {
     // Cuando el juego termina la petición, recarga la página para ver el estado nuevo
     if (W.jQuery) W.jQuery(W.document).one('ajaxComplete', () => setTimeout(() => location.reload(), 400));
@@ -832,7 +849,10 @@
       if (s) location.href = `index.php?a=freight&n=${s.n}`;
       else location.href = finRonda().url;
     });
-    siguientePendiente(actual, faseBusca).then((s) => { sig.textContent = s ? `Siguiente: #${s.numero} ${s.estado} →` : finRonda().txt; });
+    siguientePendiente(actual, faseBusca).then((s) => {
+      sig.textContent = s ? `Siguiente: #${s.numero} ${s.estado} →` : finRonda().txt;
+      precargar(s ? `index.php?a=freight&n=${s.n}` : finRonda().url);
+    });
 
     const asignar = (a) => {
       const b = botonOnclick(a.re);
@@ -843,11 +863,24 @@
       b.click();
       return true;
     };
+    // Acción principal (cargar, conducir, descargar, terminar): cuando el juego responde, se comprueba por detrás
+    // que la carga ha cambiado de estado y se pasa DIRECTAMENTE a la siguiente (sin recargar esta ficha).
+    // Si no ha cambiado (error, falta algo), se recarga la ficha para que veas el aviso del juego.
     const accionPrincipal = () => {
       const b = botonAccionPrincipal();
       if (!b) return false;
       alActuar();
-      refrescarTrasAjax();
+      if (W.jQuery) W.jQuery(W.document).one('ajaxComplete', () => setTimeout(async () => {
+        try {
+          const d = await cargarDoc(location.href);
+          const nueva = (d.body.textContent.replace(/\s+/g, ' ').match(/Carga #\d+ (\S+)/) || [])[1] || '';
+          if (!nueva || nueva === fase) { location.reload(); return; }
+          actualizarEnRonda(actual, nueva);
+          const s = await siguientePendiente(actual, faseBusca);
+          location.href = s ? `index.php?a=freight&n=${s.n}` : finRonda().url;
+        } catch (e) { location.reload(); }
+      }, 300));
+      else refrescarTrasAjax();
       b.click();
       return true;
     };
@@ -2215,6 +2248,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.41': 'Cargas más rápidas: la siguiente ficha se precarga por detrás, y tras cargar/conducir/descargar/terminar pasas directamente a la siguiente sin recargar la actual.',
     '0.40': 'Camiones por ciudad: ya no cuenta dos veces los camiones que han llegado sin descargar (ni el que llega justo mientras se lee).',
     '0.39': 'Ronda encadenada con el Espacio (Almacén → cargas → Almacén / Estación → Viajes → Almacén), mejores bloques de viajes por ruta, panel plegado en una línea que se abre al pasar el ratón, y Refinerías/Estaciones de la corporación detectadas al cambiar de pestaña.',
     '0.38': 'Cuenta atrás en la pestaña y aviso (notificación y sonido) cuando llegan los camiones; en Rellenar crudo, sin pendientes el Espacio vuelve a Refinerías.',
