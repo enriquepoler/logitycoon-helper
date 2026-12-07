@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.43
+// @version      0.44
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -67,7 +67,8 @@
     viajesPorDia: 7,              // viajes por camión al día, para estimaciones
     kmPorDia: 2350,               // km por camión al día, para el aviso de renovación
     edadJubilacion: 65,           // edad a la que se jubilan los empleados (aviso de jubilaciones)
-    paisesCombustible: 'España',  // países cuyo depósito de la corporación se vigila (separados por comas)
+    paisesCombustible: 'auto',    // países cuyo depósito de la corporación se vigila (separados por comas) · «auto» = donde están tus camiones
+    repostarAntesDeDescargar: true, // al ir a empezar a descargar, si hay camiones por repostar, ir antes a la Estación de servicio
     transporteCombustible: 'inmediata', // refinería → estación: 'defecto' (3 h), 'rapida' (45 min) o 'inmediata'
     refineriaOtroPais: false,     // si su estación está llena, ¿proponer llevarlo a otro país (+2.700 €)?
     crudoMaxEurL: 0,
@@ -92,7 +93,8 @@
     ['viajesPorDia', 'Viajes por camión al día (estimaciones)', 'number'],
     ['kmPorDia', 'Km por camión al día (aviso de renovación)', 'number'],
     ['edadJubilacion', 'Edad de jubilación de los empleados', 'number'],
-    ['paisesCombustible', 'Países a vigilar del combustible de la corporación (separados por comas)', 'text'],
+    ['paisesCombustible', 'Países a vigilar del combustible de la corporación (separados por comas; «auto» = donde están tus camiones)', 'text'],
+    ['repostarAntesDeDescargar', 'Antes de empezar a descargar, si hay camiones por repostar, ir primero a la Estación de servicio', 'check'],
     ['transporteCombustible', 'Velocidad al transportar combustible de refinería a estación', 'select', ['inmediata', 'rapida', 'defecto']],
     ['refineriaOtroPais', 'Refinerías: incluir llevarlo a otro país si su estación está llena (+2.700 €)', 'check'],
     ['crudoMaxEurL', 'Rellenar refinerías: precio máximo del crudo en €/L (0 = sin límite)', 'number'],
@@ -153,6 +155,24 @@
   const hoy = () => new Date().toISOString().slice(0, 10);
   const pagina = new URLSearchParams(location.search).get('a') || 'home';
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window; // la ventana real del juego
+  // El juego cambia de página por dentro (loadPage: carga el contenido y cambia la dirección con pushState),
+  // sin recargar, y el script se quedaría con la página anterior. Si cambia de página, se recarga entera para
+  // que el script arranque en la nueva. Las pestañas de Edificios de la corporación ya se siguen por dentro.
+  const clavePagina = (url) => {
+    const q = new URL(url, location.href).searchParams;
+    const a = q.get('a') || 'home';
+    return a === 'concernbuildings' ? a : `${a}|${q.get('n') || ''}|${q.get('t') || ''}|${q.get('type') || ''}`;
+  };
+  const claveInicial = clavePagina(location.href);
+  const vigilarCambioDePagina = () => {
+    if (clavePagina(location.href) !== claveInicial) location.reload();
+  };
+  try {
+    const hist = W.history;
+    const push = hist.pushState;
+    hist.pushState = function (...args) { const r = push.apply(this, args); setTimeout(vigilarCambioDePagina, 0); return r; };
+    W.addEventListener('popstate', () => setTimeout(vigilarCambioDePagina, 0));
+  } catch (e) { console.error('[LTH]', e); }
   function panel() {
     let p = document.getElementById('lth-panel');
     if (p) return p;
@@ -606,7 +626,9 @@
       const origen = (c0.match(/^(.+?) ->/) || [])[1] || '';
       const destino = (c1.match(/^(.+?)(?= \d|$)/) || [])[1] || '';
       const km = num((txt.match(/([\d.]+) km/) || [])[1]);
-      return { n, numero, estado, origen, destino, km, fila: r };
+      // Banderas de origen y destino: su número es el del país (el mismo que el de la estación de la corporación)
+      const bandera = (celda) => ((celda?.querySelector('img[src*="flags"]')?.getAttribute('src') || '').match(/(\d+)\.png/) || [])[1] || '';
+      return { n, numero, estado, origen, destino, km, paisOrigen: bandera(r.cells[0]), paisDestino: bandera(r.cells[1]), fila: r };
     }).filter((c, i, a) => c.n && a.findIndex((x) => x.n === c.n) === i);
   }
   const esPendiente = (c) => CFG.estadosPendientes.includes(c.estado);
@@ -628,19 +650,22 @@
     const orden = i < 0 ? cargas : [...cargas.slice(i + 1), ...cargas.slice(0, i)];
     const cand = orden.filter((c) => esPendiente(c) && c.n !== actual && !saltar[c.n]);
     if (fase && cand.some((c) => c.estado === fase)) return cand.find((c) => c.estado === fase);
-    // Acabado el bloque: si hay cargas «de paso» hacia una fase más avanzada que lo que queda pendiente
-    // (Descargando → Descargado, Cargando → Cargado), toca esperar a la primera de ellas, no saltar a otro bloque.
-    // Se coge la primera en el orden del almacén: es la que empezó antes y antes acabará.
-    const DE_PASO = { Descargando: 'Descargado', Cargando: 'Cargado' };
-    const rango = (f) => { const i = CFG.ordenFases.indexOf(f); return i < 0 ? 99 : i; };
-    const mejorPendiente = Math.min(...cand.map((c) => rango(c.estado)), 99);
-    const enPaso = cargas.filter((c) => DE_PASO[c.estado] && c.n !== actual && rango(DE_PASO[c.estado]) < mejorPendiente);
-    if (enPaso.length) {
-      const mejor = Math.min(...enPaso.map((c) => rango(DE_PASO[c.estado])));
-      return { ...enPaso.find((c) => rango(DE_PASO[c.estado]) === mejor), esperando: true };
-    }
-    for (const f of CFG.ordenFases) { const c = cand.find((x) => x.estado === f); if (c) return c; }
-    return cand[0];
+    // Acabado el bloque, por orden:
+    // 1) lo que se puede hacer ya y no depende de nada: terminar, descargar, mandar a conducir
+    // 2) si hay camiones descargando, esperar a la primera (al terminar libera camión y remolque para las aceptadas)
+    // 3) las aceptadas
+    // 4) si solo quedan cargas cargándose, esperar a la primera
+    const esperar = (estado) => {
+      const c = cargas.find((x) => x.estado === estado && x.n !== actual);
+      return c ? { ...c, esperando: true } : null;
+    };
+    const fases = CFG.ordenFases.filter((f) => f !== 'Aceptado');
+    for (const f of fases) { const c = cand.find((x) => x.estado === f); if (c) return c; }
+    const descargando = esperar('Descargando');
+    if (descargando) return descargando;
+    const aceptada = cand.find((x) => x.estado === 'Aceptado');
+    if (aceptada) return aceptada;
+    return esperar('Cargando') || cand[0];
   }
 
   function mejorarAlmacen() {
@@ -657,12 +682,20 @@
       ? `<b>${k}: ${v}</b> <span class="lth-dim">← te esperan</span>` : `<span class="lth-dim">${k}: ${v}</span>`)).join('<br>'));
     if (pendientes.length) {
       const primera = elegirSiguiente(cargas, null, faseRonda()) || pendientes[0];
-      boton(`Abrir #${primera.numero} ${primera.estado} (${pendientes.length} pendientes) · Espacio`, () => { location.href = `index.php?a=freight&n=${primera.n}`; });
-      // Ronda encadenada: Espacio en el Almacén abre la primera carga que te espera
+      // Espacio en el Almacén abre la primera carga que te espera (o, si vas a descargar y hay camiones
+      // por repostar, primero la Estación de servicio)
+      let ir = `index.php?a=freight&n=${primera.n}`;
+      const b = boton(`Abrir #${primera.numero} ${primera.estado} (${pendientes.length} pendientes) · Espacio`, () => { location.href = ir; });
+      repostarAntes(primera, null).then((r) => {
+        if (!r) return;
+        ir = r.url;
+        store.set('repostarParaDescargar', Date.now());
+        b.textContent = `${r.txt} · Espacio`;
+      });
       document.addEventListener('keydown', (e) => {
         if (e.code !== 'Space' || e.repeat || e.ctrlKey || e.metaKey || e.altKey || /input|textarea|select/i.test(e.target.tagName)) return;
         e.preventDefault();
-        location.href = `index.php?a=freight&n=${primera.n}`;
+        location.href = ir;
       });
     }
     // Cargas saltadas por falta de camión, remolque o empleado, y por qué
@@ -865,16 +898,23 @@
       : ['Llegado', 'Descargado'].includes(faseRonda())
         ? { url: 'index.php?a=fuelstation', txt: 'Ronda hecha ✓ → Estación de servicio' }
         : { url: 'index.php?a=warehouse', txt: 'Ronda hecha ✓ → Almacén' });
+    // A dónde ir después: la siguiente carga, o la Estación si toca repostar antes de descargar, o el fin de la ronda
+    const destino = async (s) => {
+      const r = await repostarAntes(s, faseBusca);
+      if (r) return { ...r, repostar: true };
+      if (s) return { url: `index.php?a=freight&n=${s.n}`, txt: s.esperando ? `Esperar a #${s.numero} (${s.estado.toLowerCase()}) →` : `Siguiente: #${s.numero} ${s.estado} →` };
+      return finRonda();
+    };
+    const ir = (d) => { if (d.repostar) store.set('repostarParaDescargar', Date.now()); location.href = d.url; };
     const sig = boton('Siguiente pendiente →', async (b) => {
       b.textContent = 'Buscando…';
-      const s = await siguientePendiente(actual, faseBusca);
-      if (s) location.href = `index.php?a=freight&n=${s.n}`;
-      else if (finRonda().url) location.href = finRonda().url;
-      else b.textContent = finRonda().txt;
+      const d = await destino(await siguientePendiente(actual, faseBusca));
+      if (d.url) ir(d);
+      else b.textContent = d.txt;
     });
-    siguientePendiente(actual, faseBusca).then((s) => {
-      sig.textContent = s ? (s.esperando ? `Esperar a #${s.numero} (${s.estado.toLowerCase()}) →` : `Siguiente: #${s.numero} ${s.estado} →`) : finRonda().txt;
-      precargar(s ? `index.php?a=freight&n=${s.n}` : finRonda().url);
+    siguientePendiente(actual, faseBusca).then(destino).then((d) => {
+      sig.textContent = d.txt;
+      if (!d.repostar) precargar(d.url); // la Estación no se precarga: contaría como visitada
     });
 
     const asignar = (a) => {
@@ -902,9 +942,8 @@
           const nueva = (d.body.textContent.replace(/\s+/g, ' ').match(/Carga #\d+ (\S+)/) || [])[1] || '';
           if (!nueva || nueva === fase) { location.reload(); return; }
           actualizarEnRonda(actual, nueva);
-          const s = await siguientePendiente(actual, faseBusca);
-          if (s) location.href = `index.php?a=freight&n=${s.n}`;
-          else if (finRonda().url) location.href = finRonda().url;
+          const dest = await destino(await siguientePendiente(actual, faseBusca));
+          if (dest.url) ir(dest);
           else location.reload();
         } catch (e) { location.reload(); }
       }, 300));
@@ -940,9 +979,8 @@
   // Espacio = la fuente por defecto · S saltar este camión · N página siguiente. Cada pulsación reposta UN camión.
   const FUENTES = { c: { fn: 'refuelc', nombre: 'Corporación' }, p: { fn: 'refuel', nombre: 'Público' }, t: { fn: 'refuelft', nombre: 'Tanque' } };
 
-  function mejorarEstacion() {
-    // Se relee la tabla cada vez: el juego la vuelve a dibujar tras cada repostaje
-    const leerFilas = () => [...document.querySelectorAll('button[onclick^="refuelc("]')].map((b) => {
+  // Camiones de la Estación de servicio (de esta página o de una leída por detrás)
+  const filasEstacion = (doc) => [...doc.querySelectorAll('button[onclick^="refuelc("]')].map((b) => {
       let f = b;
       while (f.parentElement && f.parentElement.querySelectorAll('button[onclick^="refuelc("]').length === 1) f = f.parentElement;
       const txt = f.textContent.replace(/\s+/g, ' ').trim();
@@ -953,6 +991,37 @@
       const id = (b.getAttribute('onclick').match(/\((\d+)\)/) || [])[1];
       return { f, id, nombre: (txt.match(/^(Camión [\d.]+)/) || [])[1] || id, pct: (100 * litros) / capacidad, litros, capacidad };
     });
+  // ¿Cuántos camiones hay por repostar? (primera página de la Estación, sin los ya pedidos; se guarda 1 minuto)
+  async function camionesPorRepostar() {
+    const c = store.get('porRepostar', null);
+    if (c && Date.now() - c.t < 60 * 1000) return c;
+    const doc = await cargarDoc('index.php?a=fuelstation');
+    const ahora = Date.now();
+    const pedidos = store.get('repostados', {});
+    const n = filasEstacion(doc).filter((x) => x.pct < CFG.repostarBajoPct && !(pedidos[x.id] && ahora - pedidos[x.id] < 5 * 60 * 1000)).length;
+    const mas = [...doc.querySelectorAll('.pagination a')].some((x) => x.textContent.trim() === '»');
+    const r = { t: ahora, n, mas };
+    store.set('porRepostar', r);
+    return r;
+  }
+  // Antes de empezar un bloque de descargas: si hay camiones por repostar, primero a la Estación de servicio
+  // (repostar tarda más que descargar; así repostan mientras haces el resto). Devuelve { url, txt } o null.
+  async function repostarAntes(s, faseDesde) {
+    if (!CFG.repostarAntesDeDescargar || !s || s.esperando || s.estado !== 'Llegado' || faseDesde === 'Llegado') return null;
+    if (Date.now() - store.get('vueltaEstacion', 0) < 3 * 60 * 1000) return null; // acabas de pasar por la Estación
+    try {
+      const r = await camionesPorRepostar();
+      return r.n ? { url: 'index.php?a=fuelstation', txt: `⛽ Repostar antes (${r.n}${r.mas ? '+' : ''} camiones) →` } : null;
+    } catch (e) { return null; }
+  }
+
+  function mejorarEstacion() {
+    // Se relee la tabla cada vez: el juego la vuelve a dibujar tras cada repostaje
+    const leerFilas = () => filasEstacion(document);
+    store.set('vueltaEstacion', Date.now());
+    store.set('porRepostar', null);
+    const paraDescargar = Date.now() - store.get('repostarParaDescargar', 0) < 15 * 60 * 1000;
+    if (paraDescargar) precargar('index.php?a=warehouse');
     // Camiones pedidos en los últimos 5 minutos (el repostaje tarda ~1 min)
     const ahora = Date.now();
     const pedidos = Object.fromEntries(Object.entries(store.get('repostados', {})).filter(([, t]) => ahora - t < 5 * 60 * 1000));
@@ -972,7 +1041,7 @@
         sig.f.style.outline = '3px solid #3b82f6';
         if (desplazar) sig.f.scrollIntoView({ block: 'center', behavior: 'smooth' });
       }
-      info.innerHTML = `<b>C</b> corporación · <b>P</b> público · <b>T</b> tanque<br><b>Espacio</b>: ${FUENTES[CFG.fuentePorDefecto].nombre} · <b>S</b> saltar · <b>N</b> página siguiente<br>` +
+      info.innerHTML = (paraDescargar && !sig ? '<b>Espacio</b>: repostado ✓ → Almacén a descargar<br>' : '') + `<b>C</b> corporación · <b>P</b> público · <b>T</b> tanque<br><b>Espacio</b>: ${FUENTES[CFG.fuentePorDefecto].nombre} · <b>S</b> saltar · <b>N</b> página siguiente<br>` +
         `Por repostar en esta página (&lt; ${CFG.repostarBajoPct} %): <b>${porRepostar(filas).length}</b>` +
         (sig ? `<br>Siguiente: ${sig.nombre} (${Math.round(sig.pct)} %)`
           : `<br>Página lista ✓ (ninguno por debajo del ${CFG.repostarBajoPct} %)${filas.some((x) => isNaN(x.pct)) ? '<br>⚠ No pude leer el depósito de algún camión' : ''}`);
@@ -1005,8 +1074,13 @@
       if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
       const k = e.key.toLowerCase();
       if (k in FUENTES) repostar(k);
-      // Ronda: sin camiones por repostar ni más páginas, el Espacio lleva a Viajes a coger el siguiente bloque
-      else if (e.code === 'Space') { if (!repostar(CFG.fuentePorDefecto) && !paginaSiguiente() && CFG.rondaEncadenada) location.href = 'index.php?a=trips'; }
+      // Sin camiones por repostar ni más páginas: si venías a repostar antes de descargar, vuelta al Almacén;
+      // con la ronda encadenada, a Viajes a coger el siguiente bloque
+      else if (e.code === 'Space') {
+        if (repostar(CFG.fuentePorDefecto) || paginaSiguiente()) { /* hecho */ }
+        else if (paraDescargar) { store.set('repostarParaDescargar', 0); location.href = 'index.php?a=warehouse'; }
+        else if (CFG.rondaEncadenada) location.href = 'index.php?a=trips';
+      }
       else if (k === 's') { const sig = porRepostar(leerFilas())[0]; if (sig) { saltados.add(sig.id); pintar(true); } }
       else if (k === 'n') paginaSiguiente();
       else return;
@@ -1997,15 +2071,17 @@
       if (pais && m) {
         const litros = Math.round(+m[2]);
         const total = m[3] != null ? Math.round(+m[3]) : litros;
-        const id = ((r.cells[1]?.innerHTML || '').match(/ProgressBar\('fuel(\d+)'/) || [])[1];
-        out[pais] = { id, max: +m[1], litros, enCamino: Math.max(0, total - litros), hueco: +m[1] - total };
+        // Número de país = el de su bandera (el mismo de las banderas de viajes y cargas). Ojo: el «fuelN» de la barra
+        // es solo el número de fila y deja de coincidir a partir de Rumanía.
+        const id = ((r.cells[0]?.querySelector('img[src*="flags"]')?.getAttribute('src') || '').match(/(\d+)\.png/) || [])[1];
+        out[pais] = { id, bandera: true, max: +m[1], litros, enCamino: Math.max(0, total - litros), hueco: +m[1] - total };
       }
     });
     return out;
   }
   async function combustibleCorp(forzar = false) {
     const c = store.get('corpFuel', null);
-    const conId = c && Object.values(c.paises || {})[0]?.id; // los datos de versiones anteriores no traen el número de país
+    const conId = c && Object.values(c.paises || {})[0]?.bandera; // los datos de versiones anteriores traen otro número de país
     if (!forzar && c && conId && Date.now() - c.t < 10 * 60 * 1000) return c;
     const doc = pagina === 'concernbuildings' && /concernfuelstations/.test(location.search)
       ? document : await cargarDoc('index.php?a=concernbuildings&t=concernfuelstations');
@@ -2017,12 +2093,31 @@
   }
   // Una línea fija en el panel de todas las páginas con el depósito de los países vigilados
   async function panelCombustibleCorp() {
-    const vigilar = String(CFG.paisesCombustible || '').split(',').map((x) => x.trim()).filter(Boolean);
-    if (!vigilar.length) return;
+    const ajuste = String(CFG.paisesCombustible || '').trim();
+    // «auto» (o el antiguo valor por defecto, «España»): los países donde están o estarán tus camiones
+    const auto = !ajuste || /^auto$/i.test(ajuste) || ajuste === 'España';
+    let vigilar = auto ? [] : ajuste.split(',').map((x) => x.trim()).filter(Boolean);
+    if (!auto && !vigilar.length) return;
     const caja = nota('<span class="lth-dim">⛽ Corporación: leyendo…</span>');
     try {
       const c = await combustibleCorp(pagina === 'fuelstation');
       if (!c) { caja.innerHTML = '<span class="lth-dim">⛽ No pude leer el combustible de la corporación</span>'; return; }
+      const camiones = {};
+      if (auto) {
+        let r = store.get('ronda', null);
+        if (!r || !r.cargas.some((x) => x.paisOrigen) || Date.now() - r.t > 30 * 60 * 1000) {
+          guardarRonda(leerCargas(await cargarDoc('index.php?a=warehouse')));
+          r = store.get('ronda', null);
+        }
+        // Cargando o esperando a salir: están en el origen; el resto, en el destino (o llegando)
+        const nombre = Object.fromEntries(Object.entries(c.paises).map(([p, v]) => [v.id, p]));
+        (r?.cargas || []).forEach((x) => {
+          const id = /^(Aceptado|Cargando|Cargado)/.test(x.estado) ? x.paisOrigen : x.paisDestino;
+          if (nombre[id]) camiones[nombre[id]] = (camiones[nombre[id]] || 0) + 1;
+        });
+        vigilar = Object.keys(camiones).sort((a, b) => camiones[b] - camiones[a]);
+        if (!vigilar.length) { caja.innerHTML = '<span class="lth-dim">⛽ Sin camiones en ruta: nada que vigilar</span>'; return; }
+      }
       caja.innerHTML = vigilar.map((p) => {
         const v = c.paises[p];
         if (!v) return `<span class="lth-dim">⛽ ${p}: no aparece en la corporación</span>`;
@@ -2030,6 +2125,7 @@
         const clase = pct < 25 ? 'lth-mal' : pct < 50 ? '' : 'lth-dim';
         const color = pct >= 25 && pct < 50 ? ' style="color:#fb923c;font-weight:600"' : '';
         return `<span class="${clase}"${color}>⛽ Corporación ${p}: ${fmt(v.litros)} / ${fmt(v.max)} L (${pct} %)</span>` +
+          (camiones[p] ? ` <span class="lth-dim">· ${camiones[p]} camión(es)</span>` : '') +
           (pct < 25 ? ' <span class="lth-dim">→ rellénalo en Edificios de la corporación</span>' : '');
       }).join('<br>');
     } catch (e) { caja.innerHTML = '<span class="lth-dim">⛽ No pude leer el combustible de la corporación</span>'; console.error('[LTH]', e); }
@@ -2278,6 +2374,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.44': 'Cargas: primero terminar, descargar y mandar a conducir; luego esperar a las que descargan; luego las aceptadas. Antes de empezar a descargar, si hay camiones por repostar, el Espacio te lleva antes a la Estación y de ahí vuelve al Almacén. El combustible de la corporación muestra los países donde están tus camiones. El script arranca solo al cambiar de página dentro del juego. Corregido el ⛽ de destino en Viajes para países a partir de Rumanía.',
     '0.43': 'Cargas: al acabar un bloque te lleva a la primera que está descargando/cargando y espera a que termine (ya no salta a otro bloque). La ronda hasta Estación y Viajes pasa a ser un ajuste (desactivado).',
     '0.42': 'Contratar en serie con Espacio (tipo y ciudad recordados, objetivo de reemplazos por jubilación y licencias después); en Empleados, cuántos se jubilan en 3 días por puesto. Cargas: se evita el refresco del juego al pasar a la siguiente.',
     '0.41': 'Cargas más rápidas: la siguiente ficha se precarga por detrás, y tras cargar/conducir/descargar/terminar pasas directamente a la siguiente sin recargar la actual.',
