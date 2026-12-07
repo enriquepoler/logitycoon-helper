@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.44
+// @version      0.45
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -1949,6 +1949,8 @@
     contracts: [['↑ ↓', 'Cambiar de oferta'], ['Espacio / Enter', 'Aceptar la oferta marcada (se queda marcada)']],
     utilities: [['↑ ↓', 'Cambiar de oferta'], ['Espacio / Enter', 'Aceptar la oferta marcada (se queda marcada)']],
     employees_hire: [['Espacio', 'Contratar uno (tipo y ciudad recordados); al llegar al objetivo, subir licencias a los nuevos']],
+    garage_truck_wtires: [['Espacio', 'Montar el mejor juego del tipo que toca y pasar al siguiente camión']],
+    company_tires: [['Espacio', 'Vender el juego más gastado (por debajo del 20 %)']],
     shopcompany: [['Espacio', 'Comprar un juego de neumáticos (hasta tener uno por camión)'], ['I / V', 'Elegir invierno o verano']],
     concernoilrefineries_fill: [['Espacio', 'Rellenar de crudo la refinería marcada y pasar a la siguiente; sin pendientes, volver a Refinerías'], ['S', 'Saltar esta refinería']],
     concernoilrefineries_transportinfo: [['Espacio', 'Transportar al destino marcado y volver a Refinerías']],
@@ -2374,6 +2376,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.45': 'Neumáticos camión a camión: en Garaje, «Cambiar gastados camión a camión» abre el primero; en su página de Cambiar, Espacio monta el mejor juego del tipo que toca y pasa al siguiente (salta los que ya están bien). En Garaje → Neumáticos, Espacio vende el juego más gastado.',
     '0.44': 'Cargas: primero terminar, descargar y mandar a conducir; luego esperar a las que descargan; luego las aceptadas. Antes de empezar a descargar, si hay camiones por repostar, el Espacio te lleva antes a la Estación y de ahí vuelve al Almacén. El combustible de la corporación muestra los países donde están tus camiones. El script arranca solo al cambiar de página dentro del juego. Corregido el ⛽ de destino en Viajes para países a partir de Rumanía.',
     '0.43': 'Cargas: al acabar un bloque te lleva a la primera que está descargando/cargando y espera a que termine (ya no salta a otro bloque). La ronda hasta Estación y Viajes pasa a ser un ajuste (desactivado).',
     '0.42': 'Contratar en serie con Espacio (tipo y ciudad recordados, objetivo de reemplazos por jubilación y licencias después); en Empleados, cuántos se jubilan en 3 días por puesto. Cargas: se evita el refresco del juego al pasar a la siguiente.',
@@ -2456,6 +2459,92 @@
     boton('Ir al Garaje para cambiarlos todos', () => { location.href = 'index.php?a=garage'; }).classList.add('lth-sec');
     pintar();
   }
+  // ===== 18b. Cambiar neumáticos camión a camión (cuando el «todos» no sirve: mismo tipo, pero gastados) =====
+  // «Neumáticos de verano» en el Garaje no toca los camiones que ya llevan verano, aunque estén al 8 %.
+  // Aquí, en la página «Cambiar» de cada camión, Espacio monta el mejor juego del almacén del tipo que toca
+  // y abre el siguiente camión. Una pulsación = un camión.
+  const NEUM_MIN = 20; // por debajo de este % se cambian
+  const tipoTxt = (t) => (t === 'invierno' ? 'Invierno' : 'Verano');
+  function leerNeumaticosCamion(doc) {
+    return [...doc.querySelectorAll('tr')].map((r) => {
+      const c = [...r.cells].map((x) => x.textContent.replace(/\s+/g, ' ').trim());
+      if (!/^(Verano|Invierno)$/.test(c[1] || '')) return null;
+      const b = r.querySelector('button[onclick^="tireswitch("]');
+      return { tipo: c[1], pct: num(c[2]), actual: /Actual/.test(c[3] || ''), id: b && (b.getAttribute('onclick').match(/\((\d+)/) || [])[1], b };
+    }).filter(Boolean);
+  }
+  // Camiones que ya se sabe que están bien (vistos en esta página en las últimas 12 h) no se vuelven a abrir
+  const neumaticosT = () => store.get('neumaticosT', {});
+  const camionBien = (v, tipo) => v && Date.now() - v.t < 12 * 3600 * 1000 && v.tipo === tipoTxt(tipo) && v.pct >= NEUM_MIN;
+  async function siguienteCamionNeumaticos(actual) {
+    const ids = await idsGaraje('truck');
+    const tipo = tipoNeumaticoQueToca();
+    const vistos = neumaticosT();
+    const i = ids.indexOf(actual);
+    return ids.slice(i + 1).find((id) => !camionBien(vistos[id], tipo)) || null;
+  }
+  function mejorarCambioNeumaticos() {
+    const t = new URLSearchParams(location.search).get('t');
+    const tipo = tipoNeumaticoQueToca();
+    const lista = leerNeumaticosCamion(document);
+    const actual = lista.find((x) => x.actual);
+    if (actual) store.set('neumaticosT', { ...neumaticosT(), [t]: { tipo: actual.tipo, pct: actual.pct, t: Date.now() } });
+    const hayQueCambiar = !actual || actual.tipo !== tipoTxt(tipo) || actual.pct < NEUM_MIN;
+    const mejor = lista.filter((x) => !x.actual && x.b && x.tipo === tipoTxt(tipo)).sort((a, b) => b.pct - a.pct)[0];
+    if (mejor && hayQueCambiar) { mejor.b.closest('tr').style.outline = '3px solid #3b82f6'; }
+    const ids = store.get('ids.truck', null)?.ids || [];
+    const pos = ids.indexOf(t);
+    const info = nota(`🛞 Toca <b>${tipo}</b>${pos >= 0 ? ` · camión ${pos + 1} de ${ids.length}` : ''}<br>` +
+      (actual ? `Lleva ${actual.tipo.toLowerCase()} al ${actual.pct} %` : 'No veo el juego actual') +
+      (!hayQueCambiar ? ' <span class="lth-ok">✓ bien</span><br><b>Espacio</b>: siguiente camión'
+        : mejor ? `<br><b>Espacio</b>: montar ${mejor.tipo.toLowerCase()} al ${mejor.pct} % y pasar al siguiente`
+          : `<br><span class="lth-mal">No te quedan juegos de ${tipo} en el almacén</span> → cómpralos en la Tienda general`));
+    const siguiente = async () => {
+      info.innerHTML += '<br><span class="lth-dim">Buscando el siguiente…</span>';
+      const s = await siguienteCamionNeumaticos(t);
+      if (s) location.href = `index.php?a=garage_truck_wtires&t=${s}`;
+      else { info.innerHTML = '🛞 <b>Flota revisada ✓</b><br><span class="lth-dim">Los juegos gastados quedan en el almacén: en Garaje → Neumáticos, Espacio los vende de uno en uno</span>'; boton('Vender los gastados', () => { location.href = 'index.php?a=company_tires'; }); }
+    };
+    let ocupado = false;
+    document.addEventListener('keydown', (e) => {
+      if (e.code !== 'Space' || e.repeat || e.ctrlKey || e.metaKey || e.altKey || /input|textarea|select/i.test(e.target.tagName)) return;
+      e.preventDefault();
+      if (ocupado) return;
+      if (!hayQueCambiar) { ocupado = true; siguiente(); return; }
+      if (!mejor || mejor.b.disabled) return;
+      ocupado = true;
+      // Cuando el juego confirma el cambio, se apunta y se pasa al siguiente camión
+      if (W.jQuery) W.jQuery(W.document).one('ajaxComplete', () => setTimeout(() => {
+        const st = (document.getElementById('status')?.textContent || '').replace(/\s+/g, ' ').trim();
+        if (/error|no puedes|no tienes|no se puede/i.test(st)) { ocupado = false; nota(`<span class="lth-mal">${st}</span>`); return; }
+        store.set('neumaticosT', { ...neumaticosT(), [t]: { tipo: mejor.tipo, pct: mejor.pct, t: Date.now() } });
+        siguiente();
+      }, 300));
+      mejor.b.click();
+    });
+    boton('Siguiente camión →', () => { ocupado = true; siguiente(); }).classList.add('lth-sec');
+  }
+  // Garaje → Neumáticos: Espacio vende el juego más gastado (por debajo del mínimo), uno por pulsación.
+  // Se cobra su valor según el estado (al 8 %, el 8 % de lo que costó), así que no se pierde dinero.
+  function mejorarNeumaticosAlmacen() {
+    const filas = [...document.querySelectorAll('tr[id^="row-tires"]')].map((r) => ({
+      r, tipo: r.cells[1]?.textContent.trim(), pct: num(r.cells[2]?.textContent), b: r.querySelector('button[name="sell-tires"]'),
+    })).filter((x) => x.b);
+    const gastados = filas.filter((x) => x.pct < NEUM_MIN).sort((a, b) => a.pct - b.pct);
+    const cuenta = {};
+    filas.forEach((x) => { const k = `${x.tipo}${x.pct < NEUM_MIN ? ' gastados' : ''}`; cuenta[k] = (cuenta[k] || 0) + 1; });
+    gastados.forEach((x) => { x.r.style.background = '#fee2e2'; });
+    if (gastados[0]) gastados[0].r.style.outline = '3px solid #3b82f6';
+    nota('🛞 En el almacén: ' + Object.entries(cuenta).map(([k, v]) => `${k}: <b>${v}</b>`).join(' · ') +
+      (gastados.length ? `<br><b>Espacio</b>: vender el más gastado (${gastados[0].tipo} ${gastados[0].pct} %) · quedan ${gastados.length}`
+        : `<br><span class="lth-dim">Ninguno por debajo del ${NEUM_MIN} %</span>`));
+    document.addEventListener('keydown', (e) => {
+      if (e.code !== 'Space' || e.repeat || e.ctrlKey || e.metaKey || e.altKey || /input|textarea|select/i.test(e.target.tagName)) return;
+      if (!gastados[0]) return;
+      e.preventDefault();
+      gastados[0].b.click();
+    });
+  }
   // En el Garaje: señalar el botón que cambia toda la flota y cuántos camiones van mal
   function neumaticosGaraje() {
     const tipo = tipoNeumaticoQueToca();
@@ -2466,6 +2555,13 @@
     nota(`🛞 Toca neumáticos de <b>${tipo}</b>` + (gastados ? ` · <span class="lth-mal">${gastados} camión(es) con neumáticos bajo el 20 %</span>` : '') +
       `<br><span class="lth-dim">Compra un juego por camión en la Tienda general (Espacio) y luego «Opciones → Neumáticos de ${tipo}» aquí los cambia todos</span>`);
     boton(`Comprar neumáticos de ${tipo}`, () => { store.set('neumaticoElegido', tipo); location.href = 'index.php?a=shopcompany'; }).classList.add('lth-sec');
+    // «Todos a verano» no cambia los que ya llevan verano aunque estén gastados: uno a uno con Espacio
+    boton('🛞 Cambiar gastados camión a camión', async (b) => {
+      b.textContent = 'Buscando…';
+      const s = await siguienteCamionNeumaticos(null);
+      if (s) location.href = `index.php?a=garage_truck_wtires&t=${s}`;
+      else b.textContent = 'Todos bien ✓';
+    });
   }
 
 
@@ -2828,6 +2924,8 @@
     if (pagina !== 'employees') avisoJubilaciones();
     if (pagina === 'fuelstation') panelCombustibleCorp();
     if (pagina === 'garage_truck') mejorarFicha('truck');
+    else if (pagina === 'garage_truck_wtires') mejorarCambioNeumaticos();
+    else if (pagina === 'company_tires') mejorarNeumaticosAlmacen();
     else if (pagina === 'garage_trailer') mejorarFicha('trailer');
     else if (pagina === 'trips' || pagina === 'trips_all' || pagina === 'concernfreights') {
       mejorarViajes();
