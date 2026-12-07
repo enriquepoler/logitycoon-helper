@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.45
+// @version      0.46
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -1203,6 +1203,23 @@
 
   function mejorarFicha(tipo) {
     const actual = new URLSearchParams(location.search).get('t');
+    // Venimos de cambiar los neumáticos camión a camión: comprobar que se han cambiado y abrir el siguiente
+    const serie = store.get('neumSerie', null);
+    if (tipo === 'truck' && serie && serie.t === actual && Date.now() - serie.ts < 60 * 1000) {
+      store.set('neumSerie', null);
+      const pct = num((document.body.innerHTML.match(/ProgressBar\('tirecondition',\s*0,\s*100,\s*([\d.]+)/) || [])[1]);
+      if (isFinite(pct) && pct < NEUM_MIN) {
+        nota(`<span class="lth-mal">🛞 El cambio no se ha hecho (sigue al ${pct} %)</span>: revisa el aviso del juego`);
+      } else {
+        store.set('neumaticosT', { ...neumaticosT(), [actual]: { tipo: serie.tipo, pct: isFinite(pct) ? Math.round(pct) : serie.pct, t: Date.now() } });
+        const aviso = nota('🛞 Neumáticos cambiados ✓ · abriendo el siguiente camión…');
+        siguienteCamionNeumaticos(actual).then((s) => {
+          if (s) location.href = `index.php?a=garage_truck_wtires&t=${s}`;
+          else { aviso.innerHTML = '🛞 <b>Flota revisada ✓</b>'; boton('Vender los gastados', () => { location.href = 'index.php?a=company_tires'; }); }
+        });
+        return;
+      }
+    }
     const esCamion = tipo === 'truck';
     const falta = esCamion ? faltaAccesorio(document) : { nav: false, lock: false };
     if (esCamion) marcarCompleto(actual, !falta.nav && !falta.lock);
@@ -2376,6 +2393,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.46': 'Neumáticos camión a camión: tras montar el juego, el juego te lleva a la ficha del camión; desde ahí ahora se abre solo el siguiente.',
     '0.45': 'Neumáticos camión a camión: en Garaje, «Cambiar gastados camión a camión» abre el primero; en su página de Cambiar, Espacio monta el mejor juego del tipo que toca y pasa al siguiente (salta los que ya están bien). En Garaje → Neumáticos, Espacio vende el juego más gastado.',
     '0.44': 'Cargas: primero terminar, descargar y mandar a conducir; luego esperar a las que descargan; luego las aceptadas. Antes de empezar a descargar, si hay camiones por repostar, el Espacio te lleva antes a la Estación y de ahí vuelve al Almacén. El combustible de la corporación muestra los países donde están tus camiones. El script arranca solo al cambiar de página dentro del juego. Corregido el ⛽ de destino en Viajes para países a partir de Rumanía.',
     '0.43': 'Cargas: al acabar un bloque te lleva a la primera que está descargando/cargando y espera a que termine (ya no salta a otro bloque). La ronda hasta Estación y Viajes pasa a ser un ajuste (desactivado).',
@@ -2513,6 +2531,8 @@
       if (!hayQueCambiar) { ocupado = true; siguiente(); return; }
       if (!mejor || mejor.b.disabled) return;
       ocupado = true;
+      // Tras el cambio, el juego lleva a la ficha del camión: allí se recoge esta marca y se sigue con el siguiente
+      store.set('neumSerie', { t, tipo: mejor.tipo, pct: mejor.pct, ts: Date.now() });
       // Cuando el juego confirma el cambio, se apunta y se pasa al siguiente camión
       if (W.jQuery) W.jQuery(W.document).one('ajaxComplete', () => setTimeout(() => {
         const st = (document.getElementById('status')?.textContent || '').replace(/\s+/g, ' ').trim();
