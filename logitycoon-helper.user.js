@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.57
+// @version      0.58
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -2536,10 +2536,14 @@
           guardarRonda(leerCargas(await cargarDoc('index.php?a=warehouse')));
           r = store.get('ronda', null);
         }
-        // Cargando o esperando a salir: están en el origen; el resto, en el destino (o llegando)
+        // Solo las cargas que tienen un camión: cargando o esperando a salir (en el origen), o en ruta,
+        // llegadas y descargando (en el destino). Las aceptadas aún no tienen camión y las que están terminando
+        // ya lo han soltado: contarlas duplicaba camiones al solaparse dos vueltas.
         const nombre = Object.fromEntries(Object.entries(c.paises).map(([p, v]) => [v.id, p]));
         (r?.cargas || []).forEach((x) => {
-          const id = /^(Aceptado|Cargando|Cargado)/.test(x.estado) ? x.paisOrigen : x.paisDestino;
+          const e = x.estado.replace('✓', '');
+          if (!/^(Cargando|Cargado|Conduciendo|Llegado|Descargando|Descargado|\d{2}:)/.test(e)) return;
+          const id = /^(Cargando|Cargado)/.test(e) ? x.paisOrigen : x.paisDestino;
           if (nombre[id]) camiones[nombre[id]] = (camiones[nombre[id]] || 0) + 1;
         });
         vigilar = Object.keys(camiones).sort((a, b) => camiones[b] - camiones[a]);
@@ -2801,6 +2805,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.58': 'Combustible de la corporación: los camiones por país ya no cuentan las cargas aceptadas ni las que están terminando (salían más camiones de los que hay).',
     '0.57': 'Medir una vuelta también cuenta las acciones hechas desde el Almacén (antes solo las de la página de cada carga).',
     '0.56': 'Concesionario y tienda de remolques: la cuenta de compras va por tandas (botón para ponerla a 0) y se puede fijar cuántos comprar; al llegar, el Espacio deja de comprar.',
     '0.55': 'Ruta de vuelta a casa: en Viajes, «Calcular ruta a casa» busca la cadena de viajes (de tu tipo de remolque) más corta hasta la sede y marca el tramo que toca cada vez que entras en Viajes.',
