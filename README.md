@@ -28,7 +28,7 @@ Tampermonkey comprueba cada día si hay versión nueva y la instala sola. Para f
 | Garaje y fichas | Montar accesorios y vender en serie, neumáticos por camión, aviso de renovación |
 | Concesionarios | Comprar el mismo modelo con Espacio |
 | Tienda general | Neumáticos de temporada: Espacio compra juegos hasta tener uno por camión (el Garaje los cambia todos de una vez) |
-| Empleados | Enfermos y parados por colores, traslados con Espacio, licencias en serie, jubilaciones |
+| Empleados | Enfermos y parados por colores, traslados con Espacio, licencias en serie, jubilaciones y reemplazos; contratar en serie con Espacio |
 | Contratos y servicios | Mejor oferta por unidad y hora, selección que se mantiene, avisos de caducidad (técnicos) |
 | Todas | Cuenta atrás de llegada en el título de la pestaña y aviso (notificación y sonido) cuando llegan los camiones |
 | Inicio / Finanzas | Resumen del día (técnico, luz y agua, jubilaciones, licencias, neumáticos, refinerías y estaciones), cuántos camiones puedes comprar, patrimonio, gastos fijos y beneficio real |

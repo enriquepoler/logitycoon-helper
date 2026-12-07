@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.41
+// @version      0.42
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -870,6 +870,9 @@
       const b = botonAccionPrincipal();
       if (!b) return false;
       alActuar();
+      // El juego responde con «reloadPage()» (vuelve a pedir esta ficha): no hace falta, vamos a la siguiente
+      const recargaJuego = W.reloadPage;
+      if (typeof recargaJuego === 'function') W.reloadPage = () => {};
       if (W.jQuery) W.jQuery(W.document).one('ajaxComplete', () => setTimeout(async () => {
         try {
           const d = await cargarDoc(location.href);
@@ -1845,6 +1848,7 @@
     employees_upgrade: [['Espacio', 'Subir la licencia hasta el objetivo y pasar al siguiente camionero'], ['N', 'Siguiente camionero']],
     contracts: [['↑ ↓', 'Cambiar de oferta'], ['Espacio / Enter', 'Aceptar la oferta marcada (se queda marcada)']],
     utilities: [['↑ ↓', 'Cambiar de oferta'], ['Espacio / Enter', 'Aceptar la oferta marcada (se queda marcada)']],
+    employees_hire: [['Espacio', 'Contratar uno (tipo y ciudad recordados); al llegar al objetivo, subir licencias a los nuevos']],
     shopcompany: [['Espacio', 'Comprar un juego de neumáticos (hasta tener uno por camión)'], ['I / V', 'Elegir invierno o verano']],
     concernoilrefineries_fill: [['Espacio', 'Rellenar de crudo la refinería marcada y pasar a la siguiente; sin pendientes, volver a Refinerías'], ['S', 'Saltar esta refinería']],
     concernoilrefineries_transportinfo: [['Espacio', 'Transportar al destino marcado y volver a Refinerías']],
@@ -2248,6 +2252,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.42': 'Contratar en serie con Espacio (tipo y ciudad recordados, objetivo de reemplazos por jubilación y licencias después); en Empleados, cuántos se jubilan en 3 días por puesto. Cargas: se evita el refresco del juego al pasar a la siguiente.',
     '0.41': 'Cargas más rápidas: la siguiente ficha se precarga por detrás, y tras cargar/conducir/descargar/terminar pasas directamente a la siguiente sin recargar la actual.',
     '0.40': 'Camiones por ciudad: ya no cuenta dos veces los camiones que han llegado sin descargar (ni el que llega justo mientras se lee).',
     '0.39': 'Ronda encadenada con el Espacio (Almacén → cargas → Almacén / Estación → Viajes → Almacén), mejores bloques de viajes por ruta, panel plegado en una línea que se abre al pasar el ratón, y Refinerías/Estaciones de la corporación detectadas al cambiar de pestaña.',
@@ -2580,6 +2585,110 @@
     setInterval(tic, 1000);
   }
 
+
+  // ===== 23. Contratar en serie: Espacio contrata uno (tipo y ciudad recordados), con objetivo y licencias después =====
+  // Página «Contratar» de cada bloque: index.php?a=employees_hire&type=1 (camioneros) o type=2 (almacén).
+  // No hay candidatos que elegir: se elige el tipo (precio/salario), la ciudad y «Contratar» da de alta a uno.
+  const CONTRATAR = {
+    1: { form: 'truckers', radio: 'idt', ciudad: 'city-trucker', rol: 'Camionero', nombre: 'camioneros' },
+    2: { form: 'whemployees', radio: 'idwhe', ciudad: 'city-whe', rol: 'Empleado', nombre: 'mozos de almacén' },
+  };
+  // Ciudad donde está la flota (la más repetida en el garaje), para contratar allí
+  function ciudadDeLaFlota() {
+    const cs = (store.get('flota.cache', null)?.camiones || []).filter((c) => c.loc && c.loc !== 'En camino');
+    const cuenta = {};
+    cs.forEach((c) => { cuenta[c.loc] = (cuenta[c.loc] || 0) + 1; });
+    return Object.entries(cuenta).sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+  }
+  function mejorarContratar() {
+    const tipo = +(new URLSearchParams(location.search).get('type') || 1);
+    const conf = CONTRATAR[tipo];
+    if (!conf || !document.getElementById(conf.form)) return;
+    // Tras contratar, el juego vuelve a pedir la página (reloadPage) y sustituye el formulario: aquí no hace falta,
+    // y así se conservan tipo y ciudad elegidos. Por si acaso, todo se busca de nuevo cada vez.
+    if (typeof W.reloadPage === 'function') W.reloadPage = (cb) => { if (typeof cb === 'function') cb(); };
+    const formulario = () => document.getElementById(conf.form);
+    const todosRadios = () => [...(formulario()?.querySelectorAll(`input[name="${conf.radio}"]`) || [])];
+    const selector = () => formulario()?.querySelector(`select[name="${conf.ciudad}"]`);
+    // Tipo: el que elegiste la última vez; si no, del que más tienes y que no esté al límite («2 / 2»)
+    const filaDe = (r) => r.closest('tr');
+    const cantidad = (r) => (filaDe(r).textContent.replace(/\s+/g, ' ').match(/(\d+) ?\/ ?(\d+|∞)/) || []);
+    const elegirTipo = () => {
+      const radios = todosRadios();
+      const guardado = store.get('contratar.tipo' + tipo, null);
+      let r = radios.find((x) => x.value === guardado && !x.disabled);
+      if (!r) r = radios.filter((x) => { const c = cantidad(x); return !x.disabled && !(c[2] && c[2] !== '∞' && +c[1] >= +c[2]); })
+        .sort((a, b) => (+cantidad(b)[1] || 0) - (+cantidad(a)[1] || 0))[0];
+      if (r && !r.checked) { r.checked = true; r.dispatchEvent(new Event('change', { bubbles: true })); }
+      radios.forEach((x) => { filaDe(x).style.outline = x.checked ? '3px solid #3b82f6' : ''; filaDe(x).style.outlineOffset = '-3px'; });
+      return r;
+    };
+    const elegirCiudad = () => {
+      const sel = selector();
+      const quiero = store.get('contratar.ciudad', null) || ciudadDeLaFlota();
+      const o = quiero && sel && [...sel.options].find((x) => x.text.replace(/\s*\(Sede\)/, '').trim() === quiero);
+      if (o && sel.value !== o.value) { sel.value = o.value; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+      return sel ? sel.options[sel.selectedIndex]?.text : '';
+    };
+    // Lo que cambies a mano se recuerda (delegado en el documento: sirve aunque el juego redibuje el formulario)
+    document.addEventListener('change', (e) => {
+      if (!e.isTrusted) return;
+      if (e.target.name === conf.radio && e.target.checked) { store.set('contratar.tipo' + tipo, e.target.value); elegirTipo(); }
+      if (e.target.name === conf.ciudad) store.set('contratar.ciudad', e.target.options[e.target.selectedIndex].text.replace(/\s*\(Sede\)/, '').trim());
+    }, true);
+    const obj = store.get('contratar.objetivo', null);
+    const objetivo = obj && obj.tipo === tipo && Date.now() - obj.t < 60 * 60 * 1000 ? obj : null;
+    let hechos = objetivo ? objetivo.hechos || 0 : 0;
+    const info = nota('');
+    const pintar = () => {
+      const ciudad = elegirCiudad(); // primero la ciudad: al cambiarla, el juego vuelve a marcar el primer tipo
+      const r = elegirTipo();
+      const fila = r ? filaDe(r).textContent.replace(/\s+/g, ' ') : '';
+      const precio = (fila.match(/€ ?([\d.]+)/) || [])[1];
+      const falta = objetivo ? Math.max(0, objetivo.n - hechos) : null;
+      info.innerHTML = `👷 Contratar <b>${conf.nombre}</b> · ${precio ? `${precio} € cada uno` : 'elige tipo'} · en <b>${ciudad || '?'}</b>` +
+        (objetivo ? `<br>Objetivo: ${objetivo.n} · contratados ${hechos}` + (falta ? ` · faltan <b>${falta}</b>` : ' <span class="lth-ok">✓</span>') : `<br><span class="lth-dim">contratados ahora: ${hechos}</span>`) +
+        (falta === 0
+          ? (tipo === 1 ? `<br><b>Espacio</b>: subir la licencia ${CFG.licenciaObjetivo} a los nuevos` : '<br><span class="lth-ok">Listo ✓</span>')
+          : '<br><b>Espacio</b>: contratar uno · tipo y ciudad se recuerdan (cámbialos con el ratón)');
+    };
+    let enviando = false;
+    if (W.jQuery) W.jQuery(W.document).on('ajaxComplete', () => {
+      if (!enviando) return;
+      enviando = false;
+      hechos++;
+      if (objetivo) store.set('contratar.objetivo', { ...objetivo, hechos });
+      store.set('flota.cache', null); store.set('licencias.cola', null);
+      setTimeout(pintar, 300);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.code !== 'Space' || e.repeat || e.ctrlKey || e.metaKey || e.altKey || /input|textarea|select/i.test(e.target.tagName)) return;
+      e.preventDefault();
+      if (objetivo && hechos >= objetivo.n) {
+        store.set('contratar.objetivo', null);
+        if (tipo === 1) { store.set('licencias.cola', null); irSiguienteCamionero(null, info); }
+        return;
+      }
+      if (enviando || !todosRadios().some((x) => x.checked)) return;
+      enviando = true;
+      setTimeout(() => { enviando = false; }, 8000); // por si el juego no responde
+      formulario()?.querySelector('[type=submit], button')?.click();
+    });
+    pintar();
+    setTimeout(pintar, 600); // por si el juego redibuja la tabla tras elegir la ciudad
+  }
+  // Empleados: quién se jubila pronto por puesto, con botón para contratar sus reemplazos
+  function planReemplazos() {
+    const proximos = Object.values(store.get('edades', {})).filter((x) => diasParaJubilar(x) < 3);
+    if (!proximos.length) return;
+    const cam = proximos.filter((x) => /^Camionero/.test(x.nombre)).length;
+    const moz = proximos.filter((x) => /^Empleado/.test(x.nombre)).length;
+    nota(`👷 Se jubilan en los próximos 3 días: <b>${cam}</b> camionero(s) y <b>${moz}</b> mozo(s) de almacén` +
+      '<br><span class="lth-dim">Contrátalos antes: así no te quedas corto cuando se vayan todos a la vez</span>');
+    if (cam) boton(`Contratar ${cam} camionero(s)`, () => { store.set('contratar.objetivo', { tipo: 1, n: cam, hechos: 0, t: Date.now() }); location.href = 'index.php?a=employees_hire&type=1'; });
+    if (moz) boton(`Contratar ${moz} mozo(s) de almacén`, () => { store.set('contratar.objetivo', { tipo: 2, n: moz, hechos: 0, t: Date.now() }); location.href = 'index.php?a=employees_hire&type=2'; });
+  }
+
   // ===== Arranque =====
   try {
     if (continuarTrasVenta()) return;
@@ -2616,8 +2725,11 @@
       edificios();
     } else if (pagina === 'employees_upgrade') {
       mejorarLicencias();
+    } else if (pagina === 'employees_hire') {
+      mejorarContratar();
     } else if (pagina === 'employees') {
       mejorarEmpleados();
+      planReemplazos();
       boton(`Licencias: ir al primer camionero sin ${CFG.licenciaObjetivo}`, async (b) => {
         store.set('licencias.cola', null);
         b.textContent = 'Buscando…';
