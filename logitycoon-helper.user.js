@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.56
+// @version      0.57
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -405,8 +405,15 @@
         const porFase = {};
         FASES_CRONO.forEach((x) => { if (c.fases[x]) porFase[x] = durPasada(c.fases[x]) / 60000; });
         const W = Object.values(porFase).reduce((a, b) => a + b, 0);
-        if (!porFase.Cargado || W <= 0) { alertaPanel('Falta medir al menos la pasada de conducir: sigue o descarta.'); return; }
-        store.set('cicloMedido', { W, Td: porFase.Cargado, porFase, real: (Date.now() - c.inicio) / 60000, fecha: hoy() });
+        const real = (Date.now() - c.inicio) / 60000;
+        // Sin pasadas apuntadas (p. ej. vuelta hecha con una versión que no las contaba desde el Almacén):
+        // se guarda la vuelta entera como trabajo y la pasada de conducir como una cuarta parte
+        if (!porFase.Cargado || W <= 0) {
+          if (real < 1) { alertaPanel('Falta medir al menos la pasada de conducir: sigue o descarta.'); return; }
+          store.set('cicloMedido', { W: real, Td: real / 4, porFase: {}, real, fecha: hoy(), aproximada: true });
+          store.set('crono', null); location.reload(); return;
+        }
+        store.set('cicloMedido', { W, Td: porFase.Cargado, porFase, real, fecha: hoy() });
         store.set('crono', null); location.reload();
       });
       boton('✖ Descartar medición', () => { store.set('crono', null); location.reload(); });
@@ -854,6 +861,7 @@
         const fase = c.estado;
         const r = await hacer(c);
         if (r.ok) {
+          apuntarClic(fase, c.n); // cronómetro de vuelta: cuenta igual que pulsar el botón en la carga
           if (esPendiente({ estado: fase })) store.set('faseRonda', fase);
           if (fase === 'Llegado' || fase === 'Descargado') store.set('sinRecursos', {});
           if (r.nuevo) c.estado = r.nuevo;
@@ -2793,6 +2801,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.57': 'Medir una vuelta también cuenta las acciones hechas desde el Almacén (antes solo las de la página de cada carga).',
     '0.56': 'Concesionario y tienda de remolques: la cuenta de compras va por tandas (botón para ponerla a 0) y se puede fijar cuántos comprar; al llegar, el Espacio deja de comprar.',
     '0.55': 'Ruta de vuelta a casa: en Viajes, «Calcular ruta a casa» busca la cadena de viajes (de tu tipo de remolque) más corta hasta la sede y marca el tramo que toca cada vez que entras en Viajes.',
     '0.54': 'Asignar y cargar desde el Almacén más rápido: acciones al ritmo de antes (450 ms) y una lectura menos (el combustible se mira al ir a conducir).',
