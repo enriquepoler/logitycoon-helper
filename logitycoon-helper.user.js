@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.55
+// @version      0.56
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -1349,16 +1349,41 @@
       tarjeta.style.outline = '3px solid #3b82f6';
       setTimeout(() => marcado.scrollIntoView({ block: 'center', behavior: 'smooth' }), 300);
     }
-    // Al pulsar «Comprar» en cualquier modelo, se recuerda ese modelo y se cuenta la compra
+    // Al pulsar «Comprar» en cualquier modelo, se recuerda ese modelo y se cuenta la compra en la tanda.
+    // La tanda se pone a cero con su botón; con objetivo, el Espacio deja de comprar al llegar.
+    const a = (x) => (etiqueta === 'cabina' ? x.replace(/o(s?)$/, 'a$1') : x);
+    const info = nota('');
+    const pintar = () => {
+      const t = store.get(clave, null);
+      const n = t?.compradas || 0;
+      const obj = t?.objetivo || 0;
+      info.innerHTML = !t ? 'Pulsa «Comprar» en el modelo que quieras la primera vez'
+        : `Modelo ${t.modelo} · ${a('comprados')} en esta tanda: <b>${n}${obj ? ` / ${obj}` : ''}</b>` +
+          (obj && n >= obj ? `<br><span class="lth-ok">Objetivo cumplido ✓</span> (el Espacio ya no compra)`
+            : `<br><b>Espacio</b>: comprar ${a('otro')} ${etiqueta} de este modelo${obj ? ` · faltan ${obj - n}` : ''}`);
+    };
     botones.forEach((b) => b.addEventListener('click', () => {
       const prev = store.get(clave, null);
       const mismo = prev && prev.modelo === b.value;
-      store.set(clave, { modelo: b.value, compradas: (mismo ? prev.compradas : 0) + 1 });
+      store.set(clave, { modelo: b.value, compradas: (mismo ? prev.compradas : 0) + 1, objetivo: mismo ? prev.objetivo || 0 : 0 });
       // La flota ha cambiado: la lista de vehículos y el balance por ciudad se vuelven a leer la próxima vez
       store.set('ids.truck', null); store.set('ids.trailer', null); store.set('flota.cache', null); store.set('edificios', null);
+      pintar();
     }));
-    const info = nota(`<b>Espacio</b>: comprar otr${etiqueta === 'cabina' ? 'a' : 'o'} ${etiqueta} del modelo marcado` +
-      (g ? `<br>Modelo ${g.modelo} · comprad${etiqueta === 'cabina' ? 'as' : 'os'} seguid${etiqueta === 'cabina' ? 'as' : 'os'}: <b>${g.compradas}</b>` : '<br>Pulsa «Comprar» en el modelo que quieras la primera vez'));
+    pintar();
+    boton('Empezar tanda nueva (cuenta a 0)', () => {
+      const t = store.get(clave, null);
+      if (t) store.set(clave, { ...t, compradas: 0 });
+      pintar();
+    }).classList.add('lth-sec');
+    boton('Fijar cuántos comprar en esta tanda', () => {
+      const t = store.get(clave, null);
+      if (!t) { info.innerHTML += '<br><span class="lth-mal">Primero compra uno del modelo que quieras</span>'; return; }
+      const v = parseInt(W.prompt(`¿Cuántos ${etiqueta === 'cabina' ? 'camiones' : 'remolques'} quieres comprar en esta tanda? (0 = sin límite)`, t.objetivo || 40), 10);
+      if (!isFinite(v) || v < 0) return;
+      store.set(clave, { ...t, objetivo: v, compradas: 0 });
+      pintar();
+    }).classList.add('lth-sec');
     boton('Contar lo que hay en el garaje', async (bt) => {
       bt.textContent = 'Contando…';
       const { camiones, remolques } = await contarGaraje();
@@ -1368,7 +1393,9 @@
       if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
       if (e.code !== 'Space') return;
       e.preventDefault();
-      const b = g && botones.find((x) => x.value === g.modelo);
+      const t = store.get(clave, null);
+      if (!t || (t.objetivo && t.compradas >= t.objetivo)) return;
+      const b = botones.find((x) => x.value === t.modelo);
       if (b && !b.disabled) b.click();
     });
   }
@@ -2766,6 +2793,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.56': 'Concesionario y tienda de remolques: la cuenta de compras va por tandas (botón para ponerla a 0) y se puede fijar cuántos comprar; al llegar, el Espacio deja de comprar.',
     '0.55': 'Ruta de vuelta a casa: en Viajes, «Calcular ruta a casa» busca la cadena de viajes (de tu tipo de remolque) más corta hasta la sede y marca el tramo que toca cada vez que entras en Viajes.',
     '0.54': 'Asignar y cargar desde el Almacén más rápido: acciones al ritmo de antes (450 ms) y una lectura menos (el combustible se mira al ir a conducir).',
     '0.53': 'Vuelta desde el Almacén: al final de la lista, Espacio recarga el Almacén (estados al día y reintento de las que fallaron); R recarga en cualquier momento.',
