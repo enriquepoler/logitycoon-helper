@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.62
+// @version      0.63
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -2318,10 +2318,12 @@
           const n = Math.max(enf, v.aqui + v.llegan - sanos);
           return [n, enf ? `${enf} enfermo(s)` : 'más camiones que camioneros'];
         } },
-        { rol: 'Empleado', nombre: 'mozo', faltan: (x) => {
+        // El mozo viaja con la carga, como el camionero: en una ciudad a la que solo llegan camiones no falta nadie
+        { rol: 'Empleado', nombre: 'mozo', faltan: (x, v) => {
           const enf = del('Empleado', x, (e) => e.acc === 'Enfermo');
-          const sanos = del('Empleado', x, (e) => e.acc !== 'Enfermo');
-          return [Math.max(enf, sanos ? 0 : 1), enf ? `${enf} enfermo(s)` : 'ningún mozo'];
+          const sanos = del('Empleado', x, (e) => e.acc !== 'Enfermo') + v.llegan;
+          const n = Math.max(enf, v.aqui + v.llegan - sanos);
+          return [n, enf ? `${enf} enfermo(s)` : 'más camiones que mozos'];
         } },
       ];
       const lineas = [];
@@ -2913,6 +2915,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.63': 'Traslados: ya no pide mozos en ciudades a las que solo llegan camiones (el mozo viaja con la carga); solo si hay enfermos o más camiones aparcados que mozos.',
     '0.62': 'Descanso: el tiempo de dormir es proporcional al cansancio (~1,85 s por cada % que falta con el premium); el aviso de cuándo despiertan usa ese cálculo.',
     '0.61': 'Descanso: antes de cargar o de conducir desde el Almacén, si hay camioneros parados por debajo del 70 % (ajustable), el Espacio los manda a dormir de uno en uno (como el «Dormir todo» de Premium); las aceptadas esperan a que despierten en vez de saltarse.',
     '0.60': 'Traslados de personal por puesto: solo propone mover camioneros o mozos parados a ciudades donde falten de ese puesto (por enfermos o por más camiones que camioneros), cada uno a su destino; si falta gente y no hay parados, lo dice.',
