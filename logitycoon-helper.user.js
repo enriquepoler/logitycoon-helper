@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.59
+// @version      0.60
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -1387,7 +1387,7 @@
     boton('Fijar cuántos comprar en esta tanda', () => {
       const t = store.get(clave, null);
       if (!t) { info.innerHTML += '<br><span class="lth-mal">Primero compra uno del modelo que quieras</span>'; return; }
-      const v = parseInt(W.prompt(`¿Cuántos ${etiqueta === 'cabina' ? 'camiones' : 'remolques'} quieres comprar en esta tanda? (0 = sin límite)`, t.objetivo || 40), 10);
+      const v = parseInt(W.prompt(`¿Cuántos ${etiqueta === 'cabina' ? 'camiones' : 'remolques'} quieres comprar en esta tanda? (0 = sin límite)`, t.objetivo || store.get('nCamiones', 0) || 40), 10);
       if (!isFinite(v) || v < 0) return;
       store.set(clave, { ...t, objetivo: v, compradas: 0 });
       pintar();
@@ -2230,16 +2230,46 @@
       };
       caja.innerHTML = resumen('Camionero', 'Camioneros') + '<br>' + resumen('Empleado', 'Mozos de almacén') +
         '<br><span class="lth-dim">Rojo: enfermo · naranja: parado donde no hay camiones (para moverlo). Esta página: colores; el resumen cuenta todas las páginas.</span>';
-      // Trasladar a los parados a la ciudad con más camiones, de uno en uno
+      // Traslados por puesto: solo se propone mover a alguien si en otra ciudad con camiones FALTA alguien de su
+      // puesto (por enfermos, o porque hay más camiones que camioneros). Un parado que no hace falta se queda.
       const b = balancePorCiudad(datos);
-      const destino = Object.entries(b).sort((x, y) => (y[1].aqui + y[1].llegan) - (x[1].aqui + x[1].llegan))[0]?.[0];
-      const parados = datos.personal.filter((e) => e.acc === 'Nada' && e.e && sinCamiones(e.loc, datos));
-      if (parados.length && destino) {
-        boton(`🚕 Trasladar ${parados.length} parado(s) a ${destino}`, () => {
-          store.set('trasladoCola', { ids: parados.map((e) => e.e), destino });
-          location.href = `index.php?a=employees_transfer&e=${parados[0].e}`;
+      const conCamiones = Object.entries(b).filter(([, v]) => v.aqui + v.llegan > 0);
+      const del = (rol, x, f) => datos.personal.filter((e) => e.rol === rol && e.loc === x && f(e)).length;
+      const PUESTOS = [
+        { rol: 'Camionero', nombre: 'camionero', faltan: (x, v) => {
+          const enf = del('Camionero', x, (e) => e.acc === 'Enfermo');
+          const sanos = del('Camionero', x, (e) => e.acc !== 'Enfermo') + v.llegan;
+          const n = Math.max(enf, v.aqui + v.llegan - sanos);
+          return [n, enf ? `${enf} enfermo(s)` : 'más camiones que camioneros'];
+        } },
+        { rol: 'Empleado', nombre: 'mozo', faltan: (x) => {
+          const enf = del('Empleado', x, (e) => e.acc === 'Enfermo');
+          const sanos = del('Empleado', x, (e) => e.acc !== 'Enfermo');
+          return [Math.max(enf, sanos ? 0 : 1), enf ? `${enf} enfermo(s)` : 'ningún mozo'];
+        } },
+      ];
+      const lineas = [];
+      PUESTOS.forEach((p) => {
+        const libres = datos.personal.filter((e) => e.rol === p.rol && e.acc === 'Nada' && e.e && sinCamiones(e.loc, datos));
+        const faltas = conCamiones.map(([x, v]) => [x, ...p.faltan(x, v)]).filter(([, n]) => n > 0).sort((a, c) => c[1] - a[1]);
+        const items = [];
+        const pendientes = [];
+        faltas.forEach(([x, n, porque]) => {
+          const cuantos = Math.min(n, libres.length);
+          libres.splice(0, cuantos).forEach((e) => items.push({ e: e.e, destino: x, desde: e.loc }));
+          if (cuantos) lineas.push(`🚕 ${cuantos} ${p.nombre}(s) → <b>${x}</b> <span class="lth-dim">(${porque})</span>`);
+          if (n > cuantos) pendientes.push(`${n - cuantos} en ${x} (${porque})`);
         });
-      }
+        if (pendientes.length) lineas.push(`<span class="lth-mal">Faltan ${p.nombre}s</span>: ${pendientes.join(', ')} <span class="lth-dim">· no hay parados para mover: contrata o espera</span>`);
+        if (libres.length && !faltas.length) lineas.push(`<span class="lth-dim">${libres.length} ${p.nombre}(s) parado(s) sin camiones, pero no hacen falta en otro sitio</span>`);
+        if (items.length) {
+          boton(`🚕 Mover ${items.length} ${p.nombre}(s): ${[...new Set(items.map((i) => i.destino))].join(', ')}`, () => {
+            store.set('trasladoCola', { items });
+            location.href = `index.php?a=employees_transfer&e=${items[0].e}`;
+          });
+        }
+      });
+      if (lineas.length) nota(lineas.join('<br>'));
       panelEdades(datos);
     } catch (e) { caja.textContent = 'No pude leer la plantilla (mira la consola)'; console.error('[LTH]', e); }
   }
@@ -2409,20 +2439,22 @@
   // ===== 11. Traslados: Espacio traslada al destino sugerido y pasa al siguiente parado =====
   function mejorarTraslado() {
     const actual = new URLSearchParams(location.search).get('e');
-    const cola = store.get('trasladoCola', null);
+    const guardada = store.get('trasladoCola', null);
+    // Formato antiguo { ids, destino } → { items: [{ e, destino }] }
+    const cola = guardada && !guardada.items && guardada.ids ? { items: guardada.ids.map((e) => ({ e, destino: guardada.destino })) } : guardada;
     const sel = document.getElementById('cityid');
     const form = document.getElementById('transferemployee');
     if (!sel || !form) return;
-    const destino = cola?.destino;
+    const destino = cola?.items?.find((i) => i.e === actual)?.destino || cola?.items?.[0]?.destino;
     const opcion = destino && [...sel.options].find((o) => o.text.trim() === destino);
     if (opcion) { sel.value = opcion.value; sel.dispatchEvent(new Event('change', { bubbles: true })); }
-    const resto = (cola?.ids || []).filter((x) => x !== actual);
+    const resto = (cola?.items || []).filter((x) => x.e !== actual);
     const info = nota((destino ? `Destino: <b>${destino}</b>` : 'Elige destino') +
       (cola ? ` · quedan ${resto.length} después de este` : '') +
       '<br><b>Espacio</b>: trasladar y pasar al siguiente · <b>N</b>: saltar este');
     const siguiente = () => {
-      store.set('trasladoCola', cola ? { ...cola, ids: resto } : null);
-      if (resto.length) location.href = `index.php?a=employees_transfer&e=${resto[0]}`;
+      store.set('trasladoCola', cola ? { items: resto } : null);
+      if (resto.length) location.href = `index.php?a=employees_transfer&e=${resto[0].e}`;
       else { info.innerHTML = '<span class="lth-ok">No quedan parados por trasladar ✓</span>'; store.set('flota.cache', null); }
     };
     let enviado = false;
@@ -2805,6 +2837,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.60': 'Traslados de personal por puesto: solo propone mover camioneros o mozos parados a ciudades donde falten de ese puesto (por enfermos o por más camiones que camioneros), cada uno a su destino; si falta gente y no hay parados, lo dice.',
     '0.59': 'Contratar en serie con Espacio también para gerentes, contables, gerentes de RR. HH. y gerentes técnicos.',
     '0.58': 'Combustible de la corporación: los camiones por país ya no cuentan las cargas aceptadas ni las que están terminando (salían más camiones de los que hay).',
     '0.57': 'Medir una vuelta también cuenta las acciones hechas desde el Almacén (antes solo las de la página de cada carga).',
