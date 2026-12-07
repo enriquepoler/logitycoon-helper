@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.51
+// @version      0.52
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -771,7 +771,7 @@
         info.innerHTML = `⏳ Esperando a <b>#${c.numero}</b> (${c.estado.toLowerCase()})${tiempo.length ? ` · ${c.fila.textContent.match(/\d{2}:\d{2}:\d{2}/)[0]}` : ''}<br><span class="lth-dim">La lista se recarga sola al acabar · Espacio = recargar ya</span>`;
         return { c, esperando: true };
       }
-      const acc = c.estado === 'Aceptado' ? (c.asignada ? 'cargar' : 'asignar empleado, camión y remolque') : ACCION_LISTA[c.estado]?.txt;
+      const acc = c.estado === 'Aceptado' ? (c.asignada ? 'cargar' : 'asignar y cargar') : ACCION_LISTA[c.estado]?.txt;
       info.innerHTML = `<b>Espacio</b>: ${acc} <b>#${c.numero}</b> (${c.estado}${c.origen ? ` · ${c.origen}` : ''})<br><span class="lth-dim">O abrir la carga · S saltarla</span>`;
       return { c };
     };
@@ -786,6 +786,7 @@
     async function hacer(c) {
       const fase = c.estado;
       const tok = await tokenJuego(null);
+      let extra = '';
       if (fase === 'Aceptado' && !c.asignada) {
         // Se lee la carga para saber qué falta asignar y si hay de todo disponible en el origen
         const doc = await cargarDoc(`index.php?a=freight&n=${c.n}`);
@@ -810,7 +811,8 @@
         // Combustible: con el camión ya asignado hay que releer la carga para saber cuánto lleva
         const comb = combustibleDeCarga(falta.length ? await cargarDoc(`index.php?a=freight&n=${c.n}`) : doc);
         apuntarCombustible(c.n, comb);
-        return { ok: true, txt: 'asignada ✓' + (comb && comb.lleva < comb.gasto ? ' · ⛽ no llega: reposta antes de conducir' : ''), nuevo: 'Aceptado' };
+        // Asignada: en la misma pulsación se empieza a cargar
+        extra = comb && comb.lleva < comb.gasto ? ' · ⛽ no llega: reposta antes de conducir' : '';
       }
       // Antes de conducir: el camión tiene que llevar combustible para todo el viaje. Si se queda tirado hay que
       // repostar en carretera (a 2 €/L). Se usa lo apuntado al asignar; si no llega o no se sabe, se relee la carga.
@@ -831,8 +833,8 @@
       if (!tok) await tokenJuego(await cargarDoc(`index.php?a=freight&n=${c.n}`));
       const html = await llamarJuego(php, { f: c.n, token: store.get('tokenJuego', '') });
       apuntarRespuesta(php, html);
-      if (respuestaMala(html)) return textoRespuesta(html) ? { ok: false, txt: textoRespuesta(html) } : { ok: false, frenada: true, txt: 'frenada por el juego (demasiadas seguidas): vuelve al final de la pasada' };
-      return { ok: true, txt: `${fase === 'Aceptado' ? 'cargando' : ACCION_LISTA[fase].despues.toLowerCase()} ✓`, nuevo: fase === 'Aceptado' ? 'Cargando' : ACCION_LISTA[fase].despues };
+      if (respuestaMala(html)) return textoRespuesta(html) ? { ok: false, txt: (c.asignada && fase === 'Aceptado' ? 'asignada, pero al cargar: ' : '') + textoRespuesta(html) } : { ok: false, frenada: true, txt: 'frenada por el juego (demasiadas seguidas): vuelve al final de la pasada' };
+      return { ok: true, txt: `${fase === 'Aceptado' ? 'cargando' : ACCION_LISTA[fase].despues.toLowerCase()} ✓${extra}`, nuevo: fase === 'Aceptado' ? 'Cargando' : ACCION_LISTA[fase].despues };
     }
     async function espacio() {
       if (ocupado) return;
@@ -2612,6 +2614,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.52': 'Vuelta desde el Almacén: en las aceptadas, un solo Espacio asigna empleado, camión y remolque y empieza a cargar.',
     '0.51': 'Combustible antes de conducir: un camión que está repostando cuenta como lleno (antes podía darlo por vacío).',
     '0.50': 'Vuelta desde el Almacén: si el juego frena una acción por ir demasiado rápido, se reintenta sola (hasta 2 veces) en vez de quedar en rojo; las acciones van algo más espaciadas.',
     '0.49': 'Vuelta desde el Almacén: antes de mandar a conducir se comprueba que el camión lleva combustible para todo el viaje; si no llega, no sale (fila naranja) y te avisa para repostar.',
