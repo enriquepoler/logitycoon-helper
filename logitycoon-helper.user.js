@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.46
+// @version      0.47
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -2393,6 +2393,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.47': 'Garaje → Neumáticos: el Espacio vende los gastados uno tras otro (antes solo vendía el primero).',
     '0.46': 'Neumáticos camión a camión: tras montar el juego, el juego te lleva a la ficha del camión; desde ahí ahora se abre solo el siguiente.',
     '0.45': 'Neumáticos camión a camión: en Garaje, «Cambiar gastados camión a camión» abre el primero; en su página de Cambiar, Espacio monta el mejor juego del tipo que toca y pasa al siguiente (salta los que ya están bien). En Garaje → Neumáticos, Espacio vende el juego más gastado.',
     '0.44': 'Cargas: primero terminar, descargar y mandar a conducir; luego esperar a las que descargan; luego las aceptadas. Antes de empezar a descargar, si hay camiones por repostar, el Espacio te lleva antes a la Estación y de ahí vuelve al Almacén. El combustible de la corporación muestra los países donde están tus camiones. El script arranca solo al cambiar de página dentro del juego. Corregido el ⛽ de destino en Viajes para países a partir de Rumanía.',
@@ -2547,22 +2548,46 @@
   // Garaje → Neumáticos: Espacio vende el juego más gastado (por debajo del mínimo), uno por pulsación.
   // Se cobra su valor según el estado (al 8 %, el 8 % de lo que costó), así que no se pierde dinero.
   function mejorarNeumaticosAlmacen() {
-    const filas = [...document.querySelectorAll('tr[id^="row-tires"]')].map((r) => ({
+    // El juego vende por detrás y vuelve a dibujar la tabla sin recargar: se relee en cada pulsación
+    const leer = () => [...document.querySelectorAll('tr[id^="row-tires"]')].map((r) => ({
       r, tipo: r.cells[1]?.textContent.trim(), pct: num(r.cells[2]?.textContent), b: r.querySelector('button[name="sell-tires"]'),
-    })).filter((x) => x.b);
-    const gastados = filas.filter((x) => x.pct < NEUM_MIN).sort((a, b) => a.pct - b.pct);
-    const cuenta = {};
-    filas.forEach((x) => { const k = `${x.tipo}${x.pct < NEUM_MIN ? ' gastados' : ''}`; cuenta[k] = (cuenta[k] || 0) + 1; });
-    gastados.forEach((x) => { x.r.style.background = '#fee2e2'; });
-    if (gastados[0]) gastados[0].r.style.outline = '3px solid #3b82f6';
-    nota('🛞 En el almacén: ' + Object.entries(cuenta).map(([k, v]) => `${k}: <b>${v}</b>`).join(' · ') +
-      (gastados.length ? `<br><b>Espacio</b>: vender el más gastado (${gastados[0].tipo} ${gastados[0].pct} %) · quedan ${gastados.length}`
-        : `<br><span class="lth-dim">Ninguno por debajo del ${NEUM_MIN} %</span>`));
+    })).filter((x) => x.b && document.body.contains(x.r));
+    const gastadosDe = (filas) => filas.filter((x) => x.pct < NEUM_MIN).sort((a, b) => a.pct - b.pct);
+    const info = nota('');
+    let vendidos = 0, pendiente = null, pintando = false;
+    const pintar = () => {
+      pintando = true;
+      const filas = leer();
+      const gastados = gastadosDe(filas);
+      const cuenta = {};
+      filas.forEach((x) => { const k = `${x.tipo}${x.pct < NEUM_MIN ? ' gastados' : ''}`; cuenta[k] = (cuenta[k] || 0) + 1; });
+      filas.forEach((x) => { x.r.style.outline = ''; x.r.style.background = x.pct < NEUM_MIN ? '#fee2e2' : ''; });
+      if (gastados[0]) gastados[0].r.style.outline = '3px solid #3b82f6';
+      info.innerHTML = '🛞 En el almacén: ' + Object.entries(cuenta).map(([k, v]) => `${k}: <b>${v}</b>`).join(' · ') +
+        (vendidos ? ` · vendidos ahora: ${vendidos}` : '') +
+        (gastados.length ? `<br><b>Espacio</b>: vender el más gastado (${gastados[0].tipo} ${gastados[0].pct} %) · quedan ${gastados.length}`
+          : `<br><span class="lth-ok">Ninguno por debajo del ${NEUM_MIN} % ✓</span>`);
+      setTimeout(() => { pintando = false; }, 0);
+    };
+    pintar();
+    let espera;
+    new MutationObserver(() => {
+      if (pintando) return;
+      // La fila vendida ha desaparecido (o la tabla se ha redibujado): ya se puede vender la siguiente
+      if (pendiente && !document.body.contains(pendiente)) pendiente = null;
+      clearTimeout(espera);
+      espera = setTimeout(pintar, 150);
+    }).observe(document.body, { childList: true, subtree: true });
     document.addEventListener('keydown', (e) => {
       if (e.code !== 'Space' || e.repeat || e.ctrlKey || e.metaKey || e.altKey || /input|textarea|select/i.test(e.target.tagName)) return;
-      if (!gastados[0]) return;
       e.preventDefault();
-      gastados[0].b.click();
+      if (pendiente) return; // esperando a que el juego confirme la venta anterior
+      const x = gastadosDe(leer())[0];
+      if (!x || x.b.disabled) return;
+      pendiente = x.r;
+      setTimeout(() => { pendiente = null; }, 4000); // por si el juego no quita la fila
+      vendidos++;
+      x.b.click();
     });
   }
   // En el Garaje: señalar el botón que cambia toda la flota y cuántos camiones van mal
