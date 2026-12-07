@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.60
+// @version      0.61
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -69,6 +69,7 @@
     edadJubilacion: 65,           // edad a la que se jubilan los empleados (aviso de jubilaciones)
     paisesCombustible: 'auto',    // países cuyo depósito de la corporación se vigila (separados por comas) · «auto» = donde están tus camiones
     ciudadSede: 'Valencia',       // ciudad de la sede (los camiones nuevos se entregan allí)
+    dormirBajoPct: 70,            // antes de asignar y cargar, mandar a dormir a los camioneros parados por debajo de este %
     modoLista: true,              // hacer la vuelta desde el Almacén, sin abrir cada carga
     repostarAntesDeDescargar: true, // al ir a empezar a descargar, si hay camiones por repostar, ir antes a la Estación de servicio
     transporteCombustible: 'inmediata', // refinería → estación: 'defecto' (3 h), 'rapida' (45 min) o 'inmediata'
@@ -97,6 +98,7 @@
     ['edadJubilacion', 'Edad de jubilación de los empleados', 'number'],
     ['paisesCombustible', 'Países a vigilar del combustible de la corporación (separados por comas; «auto» = donde están tus camiones)', 'text'],
     ['ciudadSede', 'Ciudad de la sede (para la ruta de vuelta a casa)', 'text'],
+    ['dormirBajoPct', 'Antes de cargar, mandar a dormir a los camioneros por debajo de (%; 0 = no)', 'number'],
     ['modoLista', 'Vuelta desde el Almacén: el Espacio hace la acción de la siguiente carga sin abrirla', 'check'],
     ['repostarAntesDeDescargar', 'Antes de empezar a descargar, si hay camiones por repostar, ir primero a la Estación de servicio', 'check'],
     ['transporteCombustible', 'Velocidad al transportar combustible de refinería a estación', 'select', ['inmediata', 'rapida', 'defecto']],
@@ -753,6 +755,37 @@
     if (t) { store.set('tokenJuego', t); return t; }
     return store.get('tokenJuego', null);
   }
+  // ===== Descanso: camioneros cansados =====
+  // Con el premium de tiempos los viajes son tan cortos que no les da tiempo a recuperar durante el viaje
+  // y llegan a no poder conducir. Dormir (1,5 min con el premium) los deja al 100 %. Una pulsación = uno.
+  const dormidos = () => Object.fromEntries(Object.entries(store.get('dormidos', {})).filter(([, t]) => Date.now() - t < 3 * 60 * 1000));
+  async function camionerosCansados(forzar = false) {
+    const c = store.get('cansados', null);
+    if (!forzar && c && Date.now() - c.t < 30 * 1000) return c.lista.filter((x) => !dormidos()[x.e]);
+    const todos = [];
+    for (let p = 1; p <= 20; p++) {
+      const nuevos = leerPersonal(await cargarDoc(`index.php?a=employees&ptruckers=${p}&pwhemployees=${p}`)).filter((x) => x.e && !todos.some((y) => y.e === x.e));
+      if (!nuevos.length) break;
+      todos.push(...nuevos);
+    }
+    const lista = todos.filter((x) => x.rol === 'Camionero' && x.acc === 'Nada' && isFinite(x.energia) && x.energia < CFG.dormirBajoPct)
+      .map(({ fila, ...x }) => x).sort((a, b) => a.energia - b.energia);
+    store.set('cansados', { t: Date.now(), lista });
+    return lista.filter((x) => !dormidos()[x.e]);
+  }
+  async function dormirEmpleado(e) {
+    const html = await llamarJuego('employee_sleep', { e });
+    apuntarRespuesta('employee_sleep', html);
+    const ok = /setItem\(\s*["']Success/.test(html) && !respuestaMala(html);
+    if (ok) store.set('dormidos', { ...dormidos(), [e]: Date.now() });
+    return { ok, txt: textoRespuesta(html) };
+  }
+  // Segundos que faltan para que se despierte el último que mandaste a dormir (dura ~95 s con el premium)
+  const despiertanEn = () => {
+    const ts = Object.values(dormidos());
+    return ts.length ? Math.max(0, Math.round((Math.max(...ts) + (CFG.factorAcciones < 1 ? 95 : 380) * 1000 - Date.now()) / 1000)) : 0;
+  };
+
   function vueltaDesdeLista(cargas) {
     const saltadasAqui = new Set();
     const info = nota('');
@@ -790,6 +823,21 @@
       return { c };
     };
     let sig = elegir();
+    // Antes de asignar y cargar: camioneros cansados → Espacio los manda a dormir, de uno en uno
+    let cansados = [];
+    const pintarDormir = () => {
+      info.innerHTML = `😴 <b>${cansados.length}</b> camionero(s) por debajo del ${CFG.dormirBajoPct} % de descanso` +
+        `<br><b>Espacio</b>: mandar a dormir a ${cansados[0].tipo || 'Camionero'} ${cansados[0].id} (${cansados[0].energia} %, ${cansados[0].loc})` +
+        '<br><span class="lth-dim">Duermen ~1,5 min y vuelven al 100 % · S: saltar el descanso</span>';
+    };
+    const mirarCansancio = async () => {
+      // Al empezar el bloque de cargar o el de conducir (el camionero ya asignado también puede dormir)
+      const tocaMirar = (x) => x && !x.esperando && ['Aceptado', 'Cargado'].includes(x.c.estado) && faseRonda() !== x.c.estado;
+      if (!CFG.dormirBajoPct || !tocaMirar(sig)) return;
+      try { cansados = await camionerosCansados(); } catch (e) { cansados = []; }
+      if (cansados.length && tocaMirar(sig)) pintarDormir();
+    };
+    mirarCansancio();
     // Antes de empezar a descargar, repostar (igual que al abrir las cargas)
     let repostarUrl = null;
     if (sig && !sig.esperando) repostarAntes(sig.c, null).then((r) => {
@@ -812,6 +860,10 @@
           if (/(^|\D)0\s+Disponible/.test(tarjetaDe(b, a.nombre).textContent)) sinStock.push(a.nombre);
           else falta.push(a.nombre);
         });
+        // Si los camioneros que faltan están durmiendo, se espera a que despierten (no se salta 5 min)
+        if (sinStock.includes('Empleados') && despiertanEn() > 0) {
+          return { ok: false, frenada: true, txt: `camioneros durmiendo: despiertan en ~${despiertanEn()} s` };
+        }
         if (sinStock.length) {
           store.set('sinRecursos', { ...sinRecursos(), [c.n]: { t: Date.now(), falta: sinStock.join(' + ') } });
           return { ok: false, txt: `sin ${sinStock.join(' ni ').toLowerCase()} libre`, saltar: true };
@@ -847,11 +899,27 @@
       if (!tok) await tokenJuego(await cargarDoc(`index.php?a=freight&n=${c.n}`));
       const html = await llamarJuego(php, { f: c.n, token: store.get('tokenJuego', '') });
       apuntarRespuesta(php, html);
+      // Camionero durmiendo o sin descanso: la carga sigue en la cola (vuelve cuando despierte)
+      if (respuestaMala(html) && /dorm|descans|cansad|sueño|energ/i.test(textoRespuesta(html))) {
+        return { ok: false, frenada: true, txt: `${textoRespuesta(html)}${despiertanEn() ? ` · despiertan en ~${despiertanEn()} s` : ' · Z: mandar a dormir a los cansados'}` };
+      }
       if (respuestaMala(html)) return textoRespuesta(html) ? { ok: false, txt: (c.asignada && fase === 'Aceptado' ? 'asignada, pero al cargar: ' : '') + textoRespuesta(html) } : { ok: false, frenada: true, txt: 'frenada por el juego (demasiadas seguidas): vuelve al final de la pasada' };
       return { ok: true, txt: `${fase === 'Aceptado' ? 'cargando' : ACCION_LISTA[fase].despues.toLowerCase()} ✓${extra}`, nuevo: fase === 'Aceptado' ? 'Cargando' : ACCION_LISTA[fase].despues };
     }
     async function espacio() {
       if (ocupado) return;
+      if (cansados.length) {
+        ocupado = true;
+        const x = cansados.shift();
+        try {
+          const r = await dormirEmpleado(x.e);
+          if (!r.ok) info.innerHTML = `<span class="lth-mal">No se pudo dormir a ${x.id}: ${r.txt || 'el juego lo ha frenado'}</span>`;
+        } catch (e) { console.error('[LTH]', e); }
+        ocupado = false;
+        if (cansados.length) pintarDormir();
+        else { info.innerHTML = `😴 Todos a dormir ✓ · despiertan en ~${despiertanEn()} s<br><span class="lth-dim">Mientras, sigue con Espacio (las aceptadas esperan a que despierten)</span>`; setTimeout(() => { sig = elegir(); }, 2500); }
+        return;
+      }
       if (repostarUrl) { store.set('repostarParaDescargar', Date.now()); location.href = repostarUrl; return; }
       if (!sig || sig.esperando) { location.reload(); return; } // fin de la lista o esperando: recargar
       const c = sig.c;
@@ -885,6 +953,7 @@
       }
       ocupado = false;
       sig = elegir();
+      mirarCansancio();
       if (sig && !sig.esperando && sig.c.estado === 'Llegado') {
         repostarAntes(sig.c, faseRonda()).then((r) => { if (r) { repostarUrl = r.url; info.innerHTML = `<b>Espacio</b>: ${r.txt}`; } });
       }
@@ -895,6 +964,8 @@
       if (e.code === 'Space') espacio();
       else if (k === 'o' && sig) location.href = `index.php?a=freight&n=${sig.c.n}`;
       else if (k === 'r') location.reload();
+      else if (k === 's' && cansados.length) { cansados = []; sig = elegir(); }
+      else if (k === 'z' && !ocupado) { camionerosCansados(true).then((l) => { cansados = l; if (l.length) { pintarDormir(); espacio(); } else info.innerHTML = '😴 Ningún camionero parado bajo el ' + CFG.dormirBajoPct + ' %'; }); }
       else if (k === 's' && repostarUrl) { repostarUrl = null; sig = elegir(); }
       else if (k === 's' && sig && !sig.esperando) { saltadasAqui.add(sig.c.n); marcar(sig.c, 'saltada', ''); actual = sig.c.n; sig = elegir(); }
       else return;
@@ -1919,7 +1990,8 @@
         const c = [...r.cells].map((x) => x.textContent.replace(/\s+/g, ' ').trim());
         const m = (c[1] || '').match(/^(\S+) ([\d.]+)/);
         const e = (r.querySelector('a[href*="employees_select"]')?.getAttribute('href').match(/[?&]e=(\d+)/) || [])[1];
-        if (m) out.push({ rol: m[1], id: m[2], e, loc: c[iL], acc: c[iA], fila: r });
+        const energia = num(c.find((x) => /^\d+ ?%$/.test(x)));
+        if (m) out.push({ rol: m[1], id: m[2], e, loc: c[iL], acc: c[iA], energia, fila: r });
       });
     });
     return out;
@@ -2837,6 +2909,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.61': 'Descanso: antes de cargar o de conducir desde el Almacén, si hay camioneros parados por debajo del 70 % (ajustable), el Espacio los manda a dormir de uno en uno (como el «Dormir todo» de Premium); las aceptadas esperan a que despierten en vez de saltarse.',
     '0.60': 'Traslados de personal por puesto: solo propone mover camioneros o mozos parados a ciudades donde falten de ese puesto (por enfermos o por más camiones que camioneros), cada uno a su destino; si falta gente y no hay parados, lo dice.',
     '0.59': 'Contratar en serie con Espacio también para gerentes, contables, gerentes de RR. HH. y gerentes técnicos.',
     '0.58': 'Combustible de la corporación: los camiones por país ya no cuentan las cargas aceptadas ni las que están terminando (salían más camiones de los que hay).',
