@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.48
+// @version      0.49
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -694,18 +694,36 @@
   }
   // La respuesta del juego es un trozo de HTML para su «#status». Bien: «reloadPage()» a secas (o un aviso
   // «Success»); mal: deja el aviso en localStorage.setItem("Error"/"Warning", "texto") o pinta una alerta roja
+  // Algunas acciones (terminar) contestan en JSON: {"error":"SUCCESS","fullerror":"Exitoso"} o el error
+  const jsonRespuesta = (txt) => { try { const j = JSON.parse(txt); return j && typeof j === 'object' && 'error' in j ? j : null; } catch (e) { return null; } };
   const textoRespuesta = (html) => {
+    const j = jsonRespuesta(html);
+    if (j) return j.fullerror || j.error;
     const m = String(html).match(/setItem\(\s*["'](?:Error|Warning|Info)["']\s*,\s*["']([^"']+)["']/);
     if (m) return m[1];
     const d = new DOMParser().parseFromString(`<div>${html}</div>`, 'text/html');
     d.querySelectorAll('script').forEach((x) => x.remove());
     return d.body.textContent.replace(/\s+/g, ' ').trim();
   };
-  const respuestaMala = (html) => /setItem\(\s*["'](Error|Warning)["']|alert-(danger|warning)|toastr\.(error|warning)/i.test(html);
+  const respuestaMala = (html) => (jsonRespuesta(html) ? jsonRespuesta(html).error !== 'SUCCESS' : /setItem\(\s*["'](Error|Warning)["']|alert-(danger|warning)|toastr\.(error|warning)/i.test(html));
   function apuntarRespuesta(php, html) {
     const r = store.get('respuestasJuego', []);
     r.unshift({ php, t: Date.now(), html: String(html).slice(0, 400) });
     store.set('respuestasJuego', r.slice(0, 15));
+  }
+  // Combustible del camión asignado frente a lo que gasta el viaje, leído de la página de la carga
+  function combustibleDeCarga(doc) {
+    const t = doc.body.textContent.replace(/\s+/g, ' ');
+    const dep = t.match(/Combustible: ([\d.]+) ?\/ ?([\d.]+) L/);
+    const gasto = num((t.match(/Combustible € ?[\d.,]+ ([\d.]+) L/) || [])[1]);
+    return dep && isFinite(gasto) ? { lleva: num(dep[1]), cabe: num(dep[2]), gasto } : null;
+  }
+  function apuntarCombustible(n, c) {
+    if (!c) return;
+    const todo = store.get('combustibleCarga', {});
+    Object.keys(todo).forEach((k) => { if (Date.now() - todo[k].t > 2 * 86400000) delete todo[k]; });
+    todo[n] = { ...c, t: Date.now() };
+    store.set('combustibleCarga', todo);
   }
   async function tokenJuego(doc) {
     const desde = (d) => ((d.documentElement?.innerHTML || '').match(/token:\s*"([^"]+)"/) || [])[1];
@@ -716,7 +734,8 @@
   function vueltaDesdeLista(cargas) {
     const saltadasAqui = new Set();
     const info = nota('');
-    let ocupado = false, actual = null, espera = null;
+    const avisoComb = nota('');
+    let ocupado = false, actual = null, espera = null, sinComb = 0;
     const marcar = (c, txt, color) => {
       c.fila.style.background = color;
       let b = c.fila.querySelector('.lth-lista');
@@ -775,11 +794,24 @@
           if (respuestaMala(html)) return { ok: false, txt: `${nombre}: ${textoRespuesta(html) || 'no se pudo'}` };
         }
         c.asignada = true;
-        // Combustible del camión frente al viaje (lo que ya avisaba la página de la carga)
-        const t = doc.body.textContent.replace(/\s+/g, ' ');
-        const dep = t.match(/Combustible: ([\d.]+) ?\/ ?([\d.]+) L/);
-        const gasto = num((t.match(/Combustible € ?[\d.,]+ ([\d.]+) L/) || [])[1]);
-        return { ok: true, txt: 'asignada ✓' + (dep && isFinite(gasto) && num(dep[1]) < gasto ? ' · ⛽ no llega sin repostar' : ''), nuevo: 'Aceptado' };
+        // Combustible: con el camión ya asignado hay que releer la carga para saber cuánto lleva
+        const comb = combustibleDeCarga(falta.length ? await cargarDoc(`index.php?a=freight&n=${c.n}`) : doc);
+        apuntarCombustible(c.n, comb);
+        return { ok: true, txt: 'asignada ✓' + (comb && comb.lleva < comb.gasto ? ' · ⛽ no llega: reposta antes de conducir' : ''), nuevo: 'Aceptado' };
+      }
+      // Antes de conducir: el camión tiene que llevar combustible para todo el viaje. Si se queda tirado hay que
+      // repostar en carretera (a 2 €/L). Se usa lo apuntado al asignar; si no llega o no se sabe, se relee la carga.
+      if (fase === 'Cargado') {
+        let comb = store.get('combustibleCarga', {})[c.n];
+        if (!comb || comb.lleva < comb.gasto) {
+          const doc = await cargarDoc(`index.php?a=freight&n=${c.n}`);
+          await tokenJuego(doc);
+          comb = combustibleDeCarga(doc);
+          apuntarCombustible(c.n, comb);
+        }
+        if (comb && comb.lleva < comb.gasto) {
+          return { ok: false, txt: `⛽ no llega: lleva ${fmt(comb.lleva)} L y el viaje gasta ${fmt(comb.gasto)} L · reposta y recarga`, sinCombustible: true };
+        }
       }
       const php = fase === 'Aceptado' ? 'freight_loading' : ACCION_LISTA[fase]?.php;
       if (!php) return { ok: false, txt: 'no sé qué hacer en este estado' };
@@ -808,9 +840,14 @@
           guardarRonda(cargas);
           if (c.estado !== 'Aceptado') actual = c.n; // tras asignar, la misma carga sigue (falta cargarla)
         } else {
-          marcar(c, `✗ ${r.txt}`, '#fee2e2');
+          marcar(c, `✗ ${r.txt}`, r.sinCombustible ? '#fed7aa' : '#fee2e2');
           saltadasAqui.add(c.n);
           actual = c.n;
+          if (r.sinCombustible) {
+            sinComb++;
+            avisoComb.innerHTML = `<span class="lth-mal">⛽ ${sinComb} carga(s) sin combustible para el viaje</span>: no se han mandado a conducir<br>` +
+              '<span class="lth-dim">Repóstalas en la Estación de servicio y recarga el Almacén</span>';
+          }
         }
       } catch (e) {
         console.error('[LTH]', e);
@@ -1045,6 +1082,7 @@
     const gasto = num((textoPag.match(/Combustible € ?[\d.,]+ ([\d.]+) L/) || [])[1]);
     const llevaL = deposito ? num(deposito[1]) : NaN;
     const sinCombustible = (fase === 'Aceptado' || fase === 'Cargado') && isFinite(llevaL) && isFinite(gasto) && llevaL < gasto;
+    if (deposito && isFinite(gasto)) apuntarCombustible(actual, { lleva: llevaL, cabe: num(deposito[2]), gasto });
     let avisadoCombustible = false;
     if (isFinite(llevaL) && isFinite(gasto) && (fase === 'Aceptado' || fase === 'Cargado')) {
       nota(sinCombustible
@@ -2561,6 +2599,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.49': 'Vuelta desde el Almacén: antes de mandar a conducir se comprueba que el camión lleva combustible para todo el viaje; si no llega, no sale (fila naranja) y te avisa para repostar.',
     '0.48': 'Vuelta desde el Almacén: el Espacio hace la acción de la siguiente carga sin abrir su página (descargar, terminar, conducir; en las aceptadas, un Espacio asigna empleado, camión y remolque y otro carga). O abre la carga, S la salta.',
     '0.47': 'Garaje → Neumáticos: el Espacio vende los gastados uno tras otro (antes solo vendía el primero).',
     '0.46': 'Neumáticos camión a camión: tras montar el juego, el juego te lleva a la ficha del camión; desde ahí ahora se abre solo el siguiente.',
