@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.58
+// @version      0.59
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -2805,6 +2805,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.59': 'Contratar en serie con Espacio también para gerentes, contables, gerentes de RR. HH. y gerentes técnicos.',
     '0.58': 'Combustible de la corporación: los camiones por país ya no cuentan las cargas aceptadas ni las que están terminando (salían más camiones de los que hay).',
     '0.57': 'Medir una vuelta también cuenta las acciones hechas desde el Almacén (antes solo las de la página de cada carga).',
     '0.56': 'Concesionario y tienda de remolques: la cuenta de compras va por tandas (botón para ponerla a 0) y se puede fijar cuántos comprar; al llegar, el Espacio deja de comprar.',
@@ -3280,6 +3281,11 @@
   const CONTRATAR = {
     1: { form: 'truckers', radio: 'idt', ciudad: 'city-trucker', rol: 'Camionero', nombre: 'camioneros' },
     2: { form: 'whemployees', radio: 'idwhe', ciudad: 'city-whe', rol: 'Empleado', nombre: 'mozos de almacén' },
+    // Sin ciudad: trabajan desde la sede
+    3: { form: 'accountants', radio: 'idac', nombre: 'contables' },
+    4: { form: 'managers', radio: 'idmgr', nombre: 'gerentes' },
+    5: { form: 'hrmanagers', radio: 'idhrmgr', nombre: 'gerentes de recursos humanos' },
+    6: { form: 'techmanagers', radio: 'idtmgr', nombre: 'gerentes técnicos' },
   };
   // Ciudad donde está la flota (la más repetida en el garaje), para contratar allí
   function ciudadDeLaFlota() {
@@ -3297,7 +3303,7 @@
     if (typeof W.reloadPage === 'function') W.reloadPage = (cb) => { if (typeof cb === 'function') cb(); };
     const formulario = () => document.getElementById(conf.form);
     const todosRadios = () => [...(formulario()?.querySelectorAll(`input[name="${conf.radio}"]`) || [])];
-    const selector = () => formulario()?.querySelector(`select[name="${conf.ciudad}"]`);
+    const selector = () => (conf.ciudad ? formulario()?.querySelector(`select[name="${conf.ciudad}"]`) : null);
     // Tipo: el que elegiste la última vez; si no, del que más tienes y que no esté al límite («2 / 2»)
     const filaDe = (r) => r.closest('tr');
     const cantidad = (r) => (filaDe(r).textContent.replace(/\s+/g, ' ').match(/(\d+) ?\/ ?(\d+|∞)/) || []);
@@ -3334,11 +3340,11 @@
       const fila = r ? filaDe(r).textContent.replace(/\s+/g, ' ') : '';
       const precio = (fila.match(/€ ?([\d.]+)/) || [])[1];
       const falta = objetivo ? Math.max(0, objetivo.n - hechos) : null;
-      info.innerHTML = `👷 Contratar <b>${conf.nombre}</b> · ${precio ? `${precio} € cada uno` : 'elige tipo'} · en <b>${ciudad || '?'}</b>` +
+      info.innerHTML = `👷 Contratar <b>${conf.nombre}</b> · ${precio ? `${precio} € cada uno` : 'elige tipo'}` + (conf.ciudad ? ` · en <b>${ciudad || '?'}</b>` : '') +
         (objetivo ? `<br>Objetivo: ${objetivo.n} · contratados ${hechos}` + (falta ? ` · faltan <b>${falta}</b>` : ' <span class="lth-ok">✓</span>') : `<br><span class="lth-dim">contratados ahora: ${hechos}</span>`) +
         (falta === 0
           ? (tipo === 1 ? `<br><b>Espacio</b>: subir la licencia ${CFG.licenciaObjetivo} a los nuevos` : '<br><span class="lth-ok">Listo ✓</span>')
-          : '<br><b>Espacio</b>: contratar uno · tipo y ciudad se recuerdan (cámbialos con el ratón)');
+          : `<br><b>Espacio</b>: contratar uno · ${conf.ciudad ? 'tipo y ciudad se recuerdan' : 'el tipo se recuerda'} (cámbialo con el ratón)`);
     };
     let enviando = false;
     if (W.jQuery) W.jQuery(W.document).on('ajaxComplete', () => {
