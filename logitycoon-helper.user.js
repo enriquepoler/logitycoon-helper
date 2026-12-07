@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.53
+// @version      0.54
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -679,9 +679,9 @@
     Cargado: { php: 'freight_driving', txt: 'conducir', despues: 'Conduciendo' },
   };
   const ASIGNAR_PHP = { Empleados: 'freight_autowhemployee', 'Camión': 'freight_autotruck', Remolque: 'freight_autotrailer' };
-  // Llamada a una acción del juego. Va más espaciada que las lecturas (700 ms): con prisas el juego las ignora.
+  // Llamada a una acción del juego, al ritmo de las lecturas (450 ms).
   // Si contesta mal pero sin decir por qué, es su freno por demasiadas acciones: se reintenta sola dos veces.
-  const RITMO_ACCION_MS = 700;
+  const RITMO_ACCION_MS = RITMO_MS;
   async function llamarJuego(php, datos) {
     for (let intento = 0; ; intento++) {
       const html = await llamarJuegoUnaVez(php, datos);
@@ -813,10 +813,10 @@
           if (respuestaMala(html)) return textoRespuesta(html) ? { ok: false, txt: `${nombre}: ${textoRespuesta(html)}` } : { ok: false, frenada: true, txt: 'frenada por el juego (demasiadas seguidas): vuelve al final de la pasada' };
         }
         c.asignada = true;
-        // Combustible: con el camión ya asignado hay que releer la carga para saber cuánto lleva
-        const comb = combustibleDeCarga(falta.length ? await cargarDoc(`index.php?a=freight&n=${c.n}`) : doc);
+        // Combustible: si el camión ya estaba asignado se sabe ahora; si no, se mira al ir a conducir
+        // (así asignar y cargar no espera una lectura más)
+        const comb = falta.includes('Camión') ? null : combustibleDeCarga(doc);
         apuntarCombustible(c.n, comb);
-        // Asignada: en la misma pulsación se empieza a cargar
         extra = comb && comb.lleva < comb.gasto ? ' · ⛽ no llega: reposta antes de conducir' : '';
       }
       // Antes de conducir: el camión tiene que llevar combustible para todo el viaje. Si se queda tirado hay que
@@ -2619,6 +2619,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.54': 'Asignar y cargar desde el Almacén más rápido: acciones al ritmo de antes (450 ms) y una lectura menos (el combustible se mira al ir a conducir).',
     '0.53': 'Vuelta desde el Almacén: al final de la lista, Espacio recarga el Almacén (estados al día y reintento de las que fallaron); R recarga en cualquier momento.',
     '0.52': 'Vuelta desde el Almacén: en las aceptadas, un solo Espacio asigna empleado, camión y remolque y empieza a cargar.',
     '0.51': 'Combustible antes de conducir: un camión que está repostando cuenta como lleno (antes podía darlo por vacío).',
