@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.52
+// @version      0.53
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -759,7 +759,12 @@
       const s = elegirSiguiente(cargas.filter((c) => !saltadasAqui.has(c.n)), actual, faseRonda());
       cargas.forEach((c) => { c.fila.style.outline = ''; });
       clearTimeout(espera);
-      if (!s) { info.innerHTML = '<span class="lth-ok">No quedan cargas pendientes ✓</span>'; return null; }
+      if (!s) {
+        const malas = saltadasAqui.size;
+        info.innerHTML = (malas ? `Fin de la lista · <span class="lth-mal">${malas} sin hacer</span>` : '<span class="lth-ok">Fin de la lista ✓</span>') +
+          '<br><b>Espacio</b>: recargar el Almacén (estados al día' + (malas ? ' y reintentar las que fallaron' : '') + ')';
+        return null;
+      }
       const c = cargas.find((x) => x.n === s.n);
       c.fila.style.outline = '3px solid #3b82f6';
       c.fila.scrollIntoView({ block: 'center', behavior: 'smooth' });
@@ -839,8 +844,7 @@
     async function espacio() {
       if (ocupado) return;
       if (repostarUrl) { store.set('repostarParaDescargar', Date.now()); location.href = repostarUrl; return; }
-      if (!sig) return;
-      if (sig.esperando) { location.reload(); return; }
+      if (!sig || sig.esperando) { location.reload(); return; } // fin de la lista o esperando: recargar
       const c = sig.c;
       ocupado = true;
       marcar(c, '…', '#e5e7eb');
@@ -880,6 +884,7 @@
       const k = e.key.toLowerCase();
       if (e.code === 'Space') espacio();
       else if (k === 'o' && sig) location.href = `index.php?a=freight&n=${sig.c.n}`;
+      else if (k === 'r') location.reload();
       else if (k === 's' && repostarUrl) { repostarUrl = null; sig = elegir(); }
       else if (k === 's' && sig && !sig.esperando) { saltadasAqui.add(sig.c.n); marcar(sig.c, 'saltada', ''); actual = sig.c.n; sig = elegir(); }
       else return;
@@ -2173,7 +2178,7 @@
     ['Espacio ×2', 'Si la ciudad de salida ya está completa, el primero avisa y el segundo acepta igual; si TODO está completo, el segundo te lleva al Almacén (Enter acepta igual)'], ['Clic en la fila', 'Marcar ese viaje']];
   const ATAJOS = {
     trips: VIAJES_ATAJOS, trips_all: VIAJES_ATAJOS, concernfreights: VIAJES_ATAJOS,
-    warehouse: [['Espacio', 'Hacer la acción de la siguiente carga (o abrirla, sin la vuelta desde el Almacén)'], ['O', 'Abrir la carga marcada'], ['S', 'Saltar la carga marcada (o el repostaje)']],
+    warehouse: [['Espacio', 'Hacer la acción de la siguiente carga (o abrirla, sin la vuelta desde el Almacén)'], ['O', 'Abrir la carga marcada'], ['S', 'Saltar la carga marcada (o el repostaje)'], ['R', 'Recargar el Almacén (también Espacio al final de la lista)']],
     freight: [['1', 'Asignar empleados'], ['2', 'Asignar camión'], ['3', 'Asignar remolque'], ['A', 'Asignar todo (premium)'],
       ['D', 'Acción principal: cargar, conducir, descargar, terminar'], ['N', 'Siguiente carga pendiente (mismo bloque)'],
       ['Espacio', 'El siguiente paso que falte; si el combustible no llega, el primero solo avisa; sin más cargas, sigue la ronda (Almacén o Estación)']],
@@ -2614,6 +2619,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.53': 'Vuelta desde el Almacén: al final de la lista, Espacio recarga el Almacén (estados al día y reintento de las que fallaron); R recarga en cualquier momento.',
     '0.52': 'Vuelta desde el Almacén: en las aceptadas, un solo Espacio asigna empleado, camión y remolque y empieza a cargar.',
     '0.51': 'Combustible antes de conducir: un camión que está repostando cuenta como lleno (antes podía darlo por vacío).',
     '0.50': 'Vuelta desde el Almacén: si el juego frena una acción por ir demasiado rápido, se reintenta sola (hasta 2 veces) en vez de quedar en rojo; las acciones van algo más espaciadas.',
