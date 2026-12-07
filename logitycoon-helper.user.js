@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.61
+// @version      0.62
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -758,7 +758,11 @@
   // ===== Descanso: camioneros cansados =====
   // Con el premium de tiempos los viajes son tan cortos que no les da tiempo a recuperar durante el viaje
   // y llegan a no poder conducir. Dormir (1,5 min con el premium) los deja al 100 %. Una pulsación = uno.
-  const dormidos = () => Object.fromEntries(Object.entries(store.get('dormidos', {})).filter(([, t]) => Date.now() - t < 3 * 60 * 1000));
+  // Dormir tarda en proporción a lo que le falta: medido con el premium, ~1,85 s por cada % (50 % → 1:31, 62 % → 1:10)
+  const SEG_POR_PCT_DORMIR = 1.85;
+  const segDormir = (energia) => Math.round((100 - (isFinite(energia) ? energia : 50)) * SEG_POR_PCT_DORMIR / (CFG.factorAcciones || 1));
+  // { id del empleado: hora a la que despierta }
+  const dormidos = () => Object.fromEntries(Object.entries(store.get('dormidos', {})).filter(([, t]) => t > Date.now() - 60 * 1000));
   async function camionerosCansados(forzar = false) {
     const c = store.get('cansados', null);
     if (!forzar && c && Date.now() - c.t < 30 * 1000) return c.lista.filter((x) => !dormidos()[x.e]);
@@ -773,17 +777,17 @@
     store.set('cansados', { t: Date.now(), lista });
     return lista.filter((x) => !dormidos()[x.e]);
   }
-  async function dormirEmpleado(e) {
+  async function dormirEmpleado(e, energia) {
     const html = await llamarJuego('employee_sleep', { e });
     apuntarRespuesta('employee_sleep', html);
     const ok = /setItem\(\s*["']Success/.test(html) && !respuestaMala(html);
-    if (ok) store.set('dormidos', { ...dormidos(), [e]: Date.now() });
+    if (ok) store.set('dormidos', { ...dormidos(), [e]: Date.now() + segDormir(energia) * 1000 });
     return { ok, txt: textoRespuesta(html) };
   }
   // Segundos que faltan para que se despierte el último que mandaste a dormir (dura ~95 s con el premium)
   const despiertanEn = () => {
     const ts = Object.values(dormidos());
-    return ts.length ? Math.max(0, Math.round((Math.max(...ts) + (CFG.factorAcciones < 1 ? 95 : 380) * 1000 - Date.now()) / 1000)) : 0;
+    return ts.length ? Math.max(0, Math.round((Math.max(...ts) - Date.now()) / 1000)) : 0;
   };
 
   function vueltaDesdeLista(cargas) {
@@ -828,7 +832,7 @@
     const pintarDormir = () => {
       info.innerHTML = `😴 <b>${cansados.length}</b> camionero(s) por debajo del ${CFG.dormirBajoPct} % de descanso` +
         `<br><b>Espacio</b>: mandar a dormir a ${cansados[0].tipo || 'Camionero'} ${cansados[0].id} (${cansados[0].energia} %, ${cansados[0].loc})` +
-        '<br><span class="lth-dim">Duermen ~1,5 min y vuelven al 100 % · S: saltar el descanso</span>';
+        `<br><span class="lth-dim">Este duerme ~${segDormir(cansados[0].energia)} s y vuelve al 100 % · S: saltar el descanso</span>`;
     };
     const mirarCansancio = async () => {
       // Al empezar el bloque de cargar o el de conducir (el camionero ya asignado también puede dormir)
@@ -912,7 +916,7 @@
         ocupado = true;
         const x = cansados.shift();
         try {
-          const r = await dormirEmpleado(x.e);
+          const r = await dormirEmpleado(x.e, x.energia);
           if (!r.ok) info.innerHTML = `<span class="lth-mal">No se pudo dormir a ${x.id}: ${r.txt || 'el juego lo ha frenado'}</span>`;
         } catch (e) { console.error('[LTH]', e); }
         ocupado = false;
@@ -2909,6 +2913,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.62': 'Descanso: el tiempo de dormir es proporcional al cansancio (~1,85 s por cada % que falta con el premium); el aviso de cuándo despiertan usa ese cálculo.',
     '0.61': 'Descanso: antes de cargar o de conducir desde el Almacén, si hay camioneros parados por debajo del 70 % (ajustable), el Espacio los manda a dormir de uno en uno (como el «Dormir todo» de Premium); las aceptadas esperan a que despierten en vez de saltarse.',
     '0.60': 'Traslados de personal por puesto: solo propone mover camioneros o mozos parados a ciudades donde falten de ese puesto (por enfermos o por más camiones que camioneros), cada uno a su destino; si falta gente y no hay parados, lo dice.',
     '0.59': 'Contratar en serie con Espacio también para gerentes, contables, gerentes de RR. HH. y gerentes técnicos.',
