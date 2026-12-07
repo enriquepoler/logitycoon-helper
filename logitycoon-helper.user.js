@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.49
+// @version      0.50
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -679,11 +679,21 @@
     Cargado: { php: 'freight_driving', txt: 'conducir', despues: 'Conduciendo' },
   };
   const ASIGNAR_PHP = { Empleados: 'freight_autowhemployee', 'Camión': 'freight_autotruck', Remolque: 'freight_autotrailer' };
-  // Llamada a una acción del juego, al mismo ritmo que las lecturas (no más de una cada 450 ms)
-  function llamarJuego(php, datos) {
+  // Llamada a una acción del juego. Va más espaciada que las lecturas (700 ms): con prisas el juego las ignora.
+  // Si contesta mal pero sin decir por qué, es su freno por demasiadas acciones: se reintenta sola dos veces.
+  const RITMO_ACCION_MS = 700;
+  async function llamarJuego(php, datos) {
+    for (let intento = 0; ; intento++) {
+      const html = await llamarJuegoUnaVez(php, datos);
+      if (!respuestaMala(html) || textoRespuesta(html) || intento >= 2) return html;
+      apuntarRespuesta(`${php} (frenado, reintento ${intento + 1})`, html);
+      await new Promise((ok) => setTimeout(ok, 1500 * (intento + 1)));
+    }
+  }
+  function llamarJuegoUnaVez(php, datos) {
     const turno = colaLecturas.then(async () => {
-      const falta = RITMO_MS - (Date.now() - store.get('ultimaLectura', 0));
-      if (falta > 0) await new Promise((ok) => setTimeout(ok, Math.min(falta, RITMO_MS)));
+      const falta = RITMO_ACCION_MS - (Date.now() - store.get('ultimaLectura', 0));
+      if (falta > 0) await new Promise((ok) => setTimeout(ok, Math.min(falta, RITMO_ACCION_MS)));
       store.set('ultimaLectura', Date.now());
       const url = `ajax/${php}.php?` + new URLSearchParams(datos).toString();
       // Sin la cabecera de las llamadas de jQuery, el juego contesta «¡Solicitud no válida!»
@@ -791,7 +801,7 @@
         for (const nombre of falta) {
           const html = await llamarJuego(ASIGNAR_PHP[nombre], { n: c.n, token });
           apuntarRespuesta(ASIGNAR_PHP[nombre], html);
-          if (respuestaMala(html)) return { ok: false, txt: `${nombre}: ${textoRespuesta(html) || 'no se pudo'}` };
+          if (respuestaMala(html)) return textoRespuesta(html) ? { ok: false, txt: `${nombre}: ${textoRespuesta(html)}` } : { ok: false, frenada: true, txt: 'frenada por el juego (demasiadas seguidas): vuelve al final de la pasada' };
         }
         c.asignada = true;
         // Combustible: con el camión ya asignado hay que releer la carga para saber cuánto lleva
@@ -818,7 +828,7 @@
       if (!tok) await tokenJuego(await cargarDoc(`index.php?a=freight&n=${c.n}`));
       const html = await llamarJuego(php, { f: c.n, token: store.get('tokenJuego', '') });
       apuntarRespuesta(php, html);
-      if (respuestaMala(html)) return { ok: false, txt: textoRespuesta(html) || 'el juego no lo ha aceptado' };
+      if (respuestaMala(html)) return textoRespuesta(html) ? { ok: false, txt: textoRespuesta(html) } : { ok: false, frenada: true, txt: 'frenada por el juego (demasiadas seguidas): vuelve al final de la pasada' };
       return { ok: true, txt: `${fase === 'Aceptado' ? 'cargando' : ACCION_LISTA[fase].despues.toLowerCase()} ✓`, nuevo: fase === 'Aceptado' ? 'Cargando' : ACCION_LISTA[fase].despues };
     }
     async function espacio() {
@@ -840,8 +850,8 @@
           guardarRonda(cargas);
           if (c.estado !== 'Aceptado') actual = c.n; // tras asignar, la misma carga sigue (falta cargarla)
         } else {
-          marcar(c, `✗ ${r.txt}`, r.sinCombustible ? '#fed7aa' : '#fee2e2');
-          saltadasAqui.add(c.n);
+          marcar(c, `${r.frenada ? '⏸' : '✗'} ${r.txt}`, r.sinCombustible ? '#fed7aa' : r.frenada ? '#fef9c3' : '#fee2e2');
+          if (!r.frenada) saltadasAqui.add(c.n); // las frenadas siguen en la cola: vuelven al dar la vuelta
           actual = c.n;
           if (r.sinCombustible) {
             sinComb++;
@@ -2599,6 +2609,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.50': 'Vuelta desde el Almacén: si el juego frena una acción por ir demasiado rápido, se reintenta sola (hasta 2 veces) en vez de quedar en rojo; las acciones van algo más espaciadas.',
     '0.49': 'Vuelta desde el Almacén: antes de mandar a conducir se comprueba que el camión lleva combustible para todo el viaje; si no llega, no sale (fila naranja) y te avisa para repostar.',
     '0.48': 'Vuelta desde el Almacén: el Espacio hace la acción de la siguiente carga sin abrir su página (descargar, terminar, conducir; en las aceptadas, un Espacio asigna empleado, camión y remolque y otro carga). O abre la carga, S la salta.',
     '0.47': 'Garaje → Neumáticos: el Espacio vende los gastados uno tras otro (antes solo vendía el primero).',
