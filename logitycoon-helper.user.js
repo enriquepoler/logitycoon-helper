@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.66
+// @version      0.67
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -71,6 +71,8 @@
     ciudadSede: 'Valencia',       // ciudad de la sede (los camiones nuevos se entregan allí)
     dormirBajoPct: 70,            // antes de asignar y cargar, mandar a dormir a los camioneros parados por debajo de este %
     modoLista: true,              // hacer la vuelta desde el Almacén, sin abrir cada carga
+    vueltaEscalonada: true,       // en la lista: cada carga avanza en cuanto puede (conducir nada más cargar), sin ir por bloques
+    elegirViajeSolo: true,        // en Viajes: al llenarse una ciudad, marcar solo el mejor viaje de la siguiente con hueco
     repostarAntesDeDescargar: true, // al ir a empezar a descargar, si hay camiones por repostar, ir antes a la Estación de servicio
     transporteCombustible: 'inmediata', // refinería → estación: 'defecto' (3 h), 'rapida' (45 min) o 'inmediata'
     refineriaOtroPais: false,     // si su estación está llena, ¿proponer llevarlo a otro país (+2.700 €)?
@@ -99,6 +101,8 @@
     ['paisesCombustible', 'Países a vigilar del combustible de la corporación (separados por comas; «auto» = donde están tus camiones)', 'text'],
     ['ciudadSede', 'Ciudad de la sede (para la ruta de vuelta a casa)', 'text'],
     ['dormirBajoPct', 'Antes de cargar, mandar a dormir a los camioneros por debajo de (%; 0 = no)', 'number'],
+    ['vueltaEscalonada', 'Almacén escalonado: cada carga avanza en cuanto puede (conducir nada más cargar), sin ir por bloques', 'check'],
+    ['elegirViajeSolo', 'Viajes: al llenarse una ciudad, marcar solo el mejor viaje de la siguiente ciudad con hueco', 'check'],
     ['modoLista', 'Vuelta desde el Almacén: el Espacio hace la acción de la siguiente carga sin abrirla', 'check'],
     ['repostarAntesDeDescargar', 'Antes de empezar a descargar, si hay camiones por repostar, ir primero a la Estación de servicio', 'check'],
     ['transporteCombustible', 'Velocidad al transportar combustible de refinería a estación', 'select', ['inmediata', 'rapida', 'defecto']],
@@ -760,7 +764,7 @@
   // y llegan a no poder conducir. Dormir (1,5 min con el premium) los deja al 100 %. Una pulsación = uno.
   // Dormir tarda en proporción a lo que le falta: medido con el premium, ~1,85 s por cada % (50 % → 1:31, 62 % → 1:10)
   const SEG_POR_PCT_DORMIR = 1.85;
-  const segDormir = (energia) => Math.round((100 - (isFinite(energia) ? energia : 50)) * SEG_POR_PCT_DORMIR / (CFG.factorAcciones || 1));
+  const segDormir = (energia) => Math.round((100 - (isFinite(energia) ? energia : 50)) * SEG_POR_PCT_DORMIR * (CFG.factorAcciones / 0.25));
   // { id del empleado: hora a la que despierta }
   const dormidos = () => Object.fromEntries(Object.entries(store.get('dormidos', {})).filter(([, t]) => t > Date.now() - 60 * 1000));
   async function camionerosCansados(forzar = false) {
@@ -802,9 +806,29 @@
       if (!b) { b = document.createElement('div'); b.className = 'lth-lista'; b.style.cssText = 'font-size:11px;font-weight:600'; c.fila.cells[0]?.appendChild(b); }
       b.textContent = txt;
     };
+    // Escalonado: cada carga avanza en cuanto puede. Se lleva la cuenta de cuándo acaba cada espera
+    // (los relojes de la lista al cargar la página; lo que hacemos, por los tiempos medidos) sin recargar.
+    const PASA_A = { Cargando: 'Cargado', Descargando: 'Descargado', Conduciendo: 'Llegado' };
+    const segRow = (c) => { const t = (c.fila.textContent.match(/(\d{2}):(\d{2}):(\d{2})/) || []).slice(1).map(Number); return t.length ? (t[0] * 60 + t[1]) * 60 + t[2] : null; };
+    cargas.forEach((c) => { if (PASA_A[c.estado]) { const sg = segRow(c); if (sg !== null) c.listoEn = Date.now() + sg * 1000 + 1500; } });
+    const segAccion = () => Math.round(54 * CFG.factorAcciones) + 2; // carga o descarga
+    const segConducir = (c) => Math.round((isFinite(c.km) ? c.km : 1000) * CFG.minutosPorKm * 60 * CFG.factorConduccion) + 3;
+    const promover = () => cargas.forEach((c) => { if (PASA_A[c.estado] && c.listoEn && c.listoEn <= Date.now()) { c.estado = PASA_A[c.estado]; c.promovida = true; c.listoEn = null; } });
+    const ORDEN_ESC = ['Cargado', 'Descargado', 'Llegado', 'Aceptado']; // primero lo que pone dinero en marcha y libera camiones
+    const elegirEscalonado = (lista) => {
+      for (const f of ORDEN_ESC) { const c = lista.find((x) => x.estado === f); if (c) return c; }
+      return null;
+    };
     const elegir = () => {
       const ahora = Date.now();
-      const s = elegirSiguiente(cargas.filter((c) => !saltadasAqui.has(c.n) && !(aplazadas[c.n] > ahora)), actual, faseRonda());
+      if (CFG.vueltaEscalonada) promover();
+      const libres = cargas.filter((c) => !saltadasAqui.has(c.n) && !(aplazadas[c.n] > ahora));
+      let s = CFG.vueltaEscalonada ? elegirEscalonado(libres) : elegirSiguiente(libres, actual, faseRonda());
+      if (CFG.vueltaEscalonada && !s) {
+        // Nada que hacer ya: esperar a la siguiente que termine su carga, descarga o viaje
+        const prox = cargas.filter((c) => c.listoEn && !saltadasAqui.has(c.n)).sort((a, b) => a.listoEn - b.listoEn)[0];
+        if (prox) s = { ...prox, esperando: true, escalonado: true };
+      }
       const enEspera = Object.values(aplazadas).filter((t) => t > ahora);
       if (!s && enEspera.length) {
         const seg = Math.max(1, Math.round((Math.min(...enEspera) - ahora) / 1000));
@@ -825,6 +849,16 @@
       const c = cargas.find((x) => x.n === s.n);
       c.fila.style.outline = '3px solid #3b82f6';
       c.fila.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      if (s.esperando && s.escalonado) {
+        const seg = Math.max(1, Math.round((s.listoEn - Date.now()) / 1000));
+        info.innerHTML = `⏳ Siguiente lista: <b>#${c.numero}</b> (${c.estado.toLowerCase()} → ${PASA_A[c.estado]?.toLowerCase()}) en ~${seg} s` +
+          '<br><span class="lth-dim">Sigue sola cuando toque · Espacio = recargar la lista</span>';
+        // Si alguna aplazada vuelve antes, se despierta entonces
+        const aplz = Object.values(aplazadas).filter((t) => t > Date.now());
+        const ms = Math.min(seg * 1000, ...(aplz.length ? [Math.min(...aplz) - Date.now() + 300] : []));
+        espera = setTimeout(() => { sig = elegir(); }, Math.max(500, ms));
+        return { c, esperando: true };
+      }
       if (s.esperando) {
         // Esperar a la que está descargando o cargando: el Almacén se recarga solo cuando acaba su tiempo
         const tiempo = (c.fila.textContent.match(/(\d{2}):(\d{2}):(\d{2})/) || []).slice(1).map(Number);
@@ -849,6 +883,8 @@
       // Al empezar el bloque de cargar o el de conducir (el camionero ya asignado también puede dormir)
       const tocaMirar = (x) => x?.c && !x.esperando && ['Aceptado', 'Cargado'].includes(x.c.estado) && faseRonda() !== x.c.estado;
       if (!CFG.dormirBajoPct || !tocaMirar(sig)) return;
+      // En escalonado las fases se alternan todo el rato: se mira como mucho cada 3 min
+      if (CFG.vueltaEscalonada) { if (Date.now() - (store.get('miradoCansancio', 0)) < 3 * 60 * 1000) return; store.set('miradoCansancio', Date.now()); }
       try { cansados = await camionerosCansados(); } catch (e) { cansados = []; }
       if (cansados.length && tocaMirar(sig)) pintarDormir();
     };
@@ -949,6 +985,9 @@
           if (esPendiente({ estado: fase })) store.set('faseRonda', fase);
           if (fase === 'Llegado' || fase === 'Descargado') store.set('sinRecursos', {});
           if (r.nuevo) c.estado = r.nuevo;
+          if (c.estado === 'Cargando' || c.estado === 'Descargando') c.listoEn = Date.now() + segAccion() * 1000;
+          if (c.estado === 'Conduciendo') c.listoEn = Date.now() + segConducir(c) * 1000;
+          c.promovida = false;
           marcar(c, r.txt, '#dcfce7');
           guardarRonda(cargas);
           if (c.estado !== 'Aceptado') actual = c.n; // tras asignar, la misma carga sigue (falta cargarla)
@@ -956,8 +995,9 @@
           marcar(c, `${r.frenada ? '⏸' : '✗'} ${r.txt}`, r.sinCombustible ? '#fed7aa' : r.frenada ? '#fef9c3' : '#fee2e2');
           // Las frenadas no se saltan: se aplazan un rato (lo que falte para que despierten, o unos segundos)
           // y mientras se sigue con las demás cargas, en vez de reintentar la misma una y otra vez
-          if (!r.frenada) saltadasAqui.add(c.n);
-          else aplazadas[c.n] = Date.now() + Math.max(8, despiertanEn() + 2) * 1000;
+          // Una carga que dimos por lista por tiempo y aún no lo estaba: se aplaza, no se salta
+          if (!r.frenada && !c.promovida) saltadasAqui.add(c.n);
+          else aplazadas[c.n] = Date.now() + Math.max(c.promovida ? 6 : 8, despiertanEn() + 2) * 1000;
           actual = c.n;
           if (r.sinCombustible) {
             sinComb++;
@@ -2292,6 +2332,29 @@
       caja.appendChild(d);
     });
   }
+  // Al llenarse la ciudad del viaje marcado, marcar el mejor viaje (€/min) de la ciudad con más hueco:
+  // así se reparten los camiones por todas las ciudades solo con Espacio
+  function autoElegirViaje() {
+    if (!CFG.elegirViajeSolo || !balanceVivo || store.get('planCasa', null)) return;
+    const b = balanceVivo();
+    const salidaActual = (store.get('viajeElegido', null)?.firma || '').split('|')[0];
+    if (salidaActual && cupoCiudad(b, salidaActual) > 0) return;
+    const ciudades = Object.keys(b).filter((x) => cupoCiudad(b, x) > 0).sort((x, y) => cupoCiudad(b, y) - cupoCiudad(b, x));
+    const todas = listas.flatMap((l) => l.filas.map((y) => ({ ...y, lista: l }))).filter((y) => y.f && isFinite(y.f.porMin));
+    for (const x of ciudades) {
+      const mejor = todas.filter((y) => y.f.salida === x).sort((p, q) => q.f.porMin - p.f.porMin)[0];
+      if (!mejor) continue;
+      listas.forEach((l) => l.filas.forEach((y) => y.r.classList.remove('clicked')));
+      mejor.radio.checked = true;
+      mejor.r.classList.add('clicked');
+      elegir(mejor.lista, mejor.radio);
+      mejor.r.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      const caja = document.getElementById('lth-auto-viaje') || Object.assign(nota(''), { id: 'lth-auto-viaje' });
+      caja.innerHTML = `➡ <b>${x}</b>: hueco para ${cupoCiudad(b, x)} · marcado ${mejor.f.salida} → ${mejor.f.destino}` +
+        `${salidaActual && salidaActual !== x ? ` <span class="lth-dim">(${salidaActual} ya está completa)</span>` : ''}<br><b>Espacio</b>: aceptar`;
+      return;
+    }
+  }
   async function balanceViajes() {
     const caja = nota('Camiones por ciudad: leyendo…');
     let datos, extra = {};
@@ -2302,6 +2365,8 @@
       balanceVivo = () => balancePorCiudad(datos, extra);
       atenuarViajes();
       bloquesViajes();
+      // Tras aceptar, el juego desmarca y se restaura la selección (50 ms): se elige después
+      setTimeout(autoElegirViaje, 150);
     };
     // Releer todo: garaje, empleados y almacén (tras comprar camiones, contratar o mover gente)
     boton('↻ Recalcular camiones por ciudad', async (b) => {
@@ -2956,6 +3021,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.67': 'Almacén escalonado: cada carga avanza en cuanto puede (conducir nada más acabar de cargar, descargar en cuanto llega), sin bloques ni recargas. Viajes: al llenarse una ciudad se marca solo el mejor viaje de la siguiente ciudad con hueco, así se llenan todas a golpe de Espacio.',
     '0.66': 'Almacén: las cargas en amarillo (frenadas, camioneros durmiendo) se aplazan unos segundos y se sigue con las demás, en vez de quedarse en bucle; si solo quedan esas, se reintentan solas.',
     '0.65': 'Balance de camiones por ciudad rehecho: los camiones cargando cuentan para su destino y no para el origen, y el ajuste con el total ya no carga todo el sobrante a una sola ciudad (con la flota repartida salían camiones de más en Murcia). El garaje se relee cada 45 s.',
     '0.64': 'Almacén: botón «😴 Dormir camioneros cansados (Z)» para buscarlos cuando quieras; luego cada Espacio duerme a uno.',
