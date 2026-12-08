@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.69
+// @version      0.70
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -1408,7 +1408,9 @@
     const pedidos = store.get('repostados', {});
     const n = filasEstacion(doc).filter((x) => x.pct < CFG.repostarBajoPct && !(pedidos[x.id] && ahora - pedidos[x.id] < 5 * 60 * 1000)).length;
     const mas = [...doc.querySelectorAll('.pagination a')].some((x) => x.textContent.trim() === '»');
-    const r = { t: ahora, n, mas };
+    // Con varios países, cada pestaña dice cuántos camiones hay por repostar allí
+    const enPestanas = [...doc.querySelectorAll('a[href*="a=fuelstation&f="]')].reduce((a, x) => a + (num((x.textContent.match(/(\d+)\s*$/) || [])[1]) || 0), 0);
+    const r = { t: ahora, n: Math.max(n, enPestanas), mas: mas || enPestanas > n };
     store.set('porRepostar', r);
     return r;
   }
@@ -1449,7 +1451,10 @@
         sig.f.style.outline = '3px solid #3b82f6';
         if (desplazar) sig.f.scrollIntoView({ block: 'center', behavior: 'smooth' });
       }
-      info.innerHTML = (paraDescargar && !sig ? '<b>Espacio</b>: repostado ✓ → Almacén a descargar<br>' : '') + `<b>C</b> corporación · <b>P</b> público · <b>T</b> tanque<br><b>Espacio</b>: ${FUENTES[CFG.fuentePorDefecto].nombre} · <b>S</b> saltar · <b>N</b> página siguiente<br>` +
+      const otros = pestanas().filter((x) => x.f !== paisActual() && x.n > 0);
+      info.innerHTML = (otros.length ? `Países con camiones por repostar: ${pestanas().map((x) => `${x.f === paisActual() ? '<b>' : ''}${x.nombre} ${x.n}${x.f === paisActual() ? '</b>' : ''}`).join(' · ')}` +
+          (!sig ? `<br><b>Espacio</b>: pasar a ${otros[0].nombre}` : '') + '<br>' : '') +
+        (paraDescargar && !sig && !otros.length ? '<b>Espacio</b>: repostado ✓ → Almacén a descargar<br>' : '') + `<b>C</b> corporación · <b>P</b> público · <b>T</b> tanque<br><b>Espacio</b>: ${FUENTES[CFG.fuentePorDefecto].nombre} · <b>S</b> saltar · <b>N</b> página siguiente<br>` +
         `Por repostar en esta página (&lt; ${CFG.repostarBajoPct} %): <b>${porRepostar(filas).length}</b>` +
         (sig ? `<br>Siguiente: ${sig.nombre} (${Math.round(sig.pct)} %)`
           : `<br>Página lista ✓ (ninguno por debajo del ${CFG.repostarBajoPct} %)${filas.some((x) => isNaN(x.pct)) ? '<br>⚠ No pude leer el depósito de algún camión' : ''}`);
@@ -1470,6 +1475,21 @@
       if (a) { location.href = a.getAttribute('href'); return true; }
       return false;
     }
+    // Con camiones en varios países, la Estación va por pestañas (una por país, con cuántos hay que repostar).
+    // Acabado este país, el Espacio pasa al siguiente que tenga camiones por repostar.
+    const pestanas = () => [...document.querySelectorAll('#page-content a[href*="a=fuelstation&f="]')].map((a) => ({
+      a, f: (a.getAttribute('href').match(/[?&]f=(\d+)/) || [])[1], n: num((a.textContent.match(/(\d+)\s*$/) || [])[1]) || 0,
+      nombre: a.textContent.replace(/\d+\s*$/, '').trim(),
+    })).filter((x) => x.f);
+    const paisActual = () => new URLSearchParams(location.search).get('f') || pestanas()[0]?.f;
+    function paisSiguiente() {
+      const ps = pestanas();
+      const i = ps.findIndex((x) => x.f === paisActual());
+      const resto = [...ps.slice(i + 1), ...ps.slice(0, Math.max(0, i))].filter((x) => x.n > 0);
+      if (!resto.length) return false;
+      location.href = resto[0].a.getAttribute('href');
+      return true;
+    }
     pintar(true);
     // Cuando el juego redibuja la tabla, se vuelven a poner los colores
     let espera;
@@ -1485,7 +1505,7 @@
       // Sin camiones por repostar ni más páginas: si venías a repostar antes de descargar, vuelta al Almacén;
       // con la ronda encadenada, a Viajes a coger el siguiente bloque
       else if (e.code === 'Space') {
-        if (repostar(CFG.fuentePorDefecto) || paginaSiguiente()) { /* hecho */ }
+        if (repostar(CFG.fuentePorDefecto) || paginaSiguiente() || paisSiguiente()) { /* hecho */ }
         else if (paraDescargar) { store.set('repostarParaDescargar', 0); location.href = 'index.php?a=warehouse'; }
         else if (CFG.rondaEncadenada) location.href = 'index.php?a=trips';
       }
@@ -3054,6 +3074,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.70': 'Estación de servicio con camiones en varios países (va por pestañas): el panel muestra cuántos hay en cada país y, acabado uno, el Espacio pasa al siguiente país con camiones por repostar.',
     '0.69': 'Almacén escalonado: cuando no queda nada pendiente, la lista se recarga sola (como mucho una vez por minuto) y luego vigila el Almacén cada 30 s; al haber algo que hacer, se recarga.',
     '0.68': 'Almacén escalonado: ya no da por lista una carga por tiempo estimado (eso reintentaba cargas hechas y las ponía en rojo); cuando toca, relee el Almacén y actúa con el estado real.',
     '0.67': 'Almacén escalonado: cada carga avanza en cuanto puede (conducir nada más acabar de cargar, descargar en cuanto llega), sin bloques ni recargas. Viajes: al llenarse una ciudad se marca solo el mejor viaje de la siguiente ciudad con hueco, así se llenan todas a golpe de Espacio.',
