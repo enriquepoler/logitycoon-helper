@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.71
+// @version      0.72
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -799,6 +799,7 @@
     const aplazadas = {}; // carga → hora hasta la que no se vuelve a intentar (frenadas, camioneros durmiendo)
     const info = nota('');
     const avisoComb = nota('');
+    const avisoNeum = nota('');
     let ocupado = false, actual = null, espera = null, sinComb = 0;
     const marcar = (c, txt, color) => {
       c.fila.style.background = color;
@@ -984,6 +985,23 @@
       if (!tok) await tokenJuego(await cargarDoc(`index.php?a=freight&n=${c.n}`));
       const html = await llamarJuego(php, { f: c.n, token: store.get('tokenJuego', '') });
       apuntarRespuesta(php, html);
+      // Neumáticos gastados: no puede salir. Se apunta el camión para cambiárselos (en Garaje o desde aquí)
+      if (respuestaMala(html) && /neum/i.test(textoRespuesta(html))) {
+        try {
+          const doc = await cargarDoc(`index.php?a=freight&n=${c.n}`);
+          const tid = ((doc.documentElement.innerHTML.match(/garage_truck&(?:amp;)?t=(\d+)/) || [])[1]);
+          const nombre = (doc.body.textContent.match(/Camión: Camión ([\d.]+)/) || [])[1] || tid;
+          const pct = num((doc.body.textContent.replace(/\s+/g, ' ').match(/Neumáticos: ([\d.]+) ?%/) || [])[1]);
+          if (tid) {
+            const scan = store.get('neumScan', null) || { gastados: [], aparcados: 0 };
+            const gastados = [...scan.gastados.filter((g) => g.t !== tid), { t: tid, nombre, loc: c.origen, tipo: '?', pct }];
+            store.set('neumScan', { ...scan, t: Date.now(), gastados });
+            avisoNeum.innerHTML = `🛞 <b>${gastados.length}</b> camión(es) sin neumáticos para salir: ${gastados.map((g) => `<a href="index.php?a=garage_truck_wtires&t=${g.t}" style="color:inherit">${g.nombre}</a>`).join(', ')}` +
+              '<br><span class="lth-dim">Clic en uno: Espacio monta el mejor juego y pasa al siguiente (si no hay juegos, cómpralos)</span>';
+          }
+        } catch (e) { console.error('[LTH]', e); }
+        return { ok: false, txt: `🛞 ${textoRespuesta(html)}`, neum: true };
+      }
       // Camionero durmiendo o sin descanso: la carga sigue en la cola (vuelve cuando despierte)
       if (respuestaMala(html) && /dorm|descans|cansad|sueño|energ/i.test(textoRespuesta(html))) {
         return { ok: false, frenada: true, txt: `${textoRespuesta(html)}${despiertanEn() ? ` · despiertan en ~${despiertanEn()} s` : ' · Z: mandar a dormir a los cansados'}` };
@@ -1026,7 +1044,7 @@
           guardarRonda(cargas);
           if (c.estado !== 'Aceptado') actual = c.n; // tras asignar, la misma carga sigue (falta cargarla)
         } else {
-          marcar(c, `${r.frenada ? '⏸' : '✗'} ${r.txt}`, r.sinCombustible ? '#fed7aa' : r.frenada ? '#fef9c3' : '#fee2e2');
+          marcar(c, `${r.frenada ? '⏸' : '✗'} ${r.txt}`, r.sinCombustible || r.neum ? '#fed7aa' : r.frenada ? '#fef9c3' : '#fee2e2');
           // Las frenadas no se saltan: se aplazan un rato (lo que falte para que despierten, o unos segundos)
           // y mientras se sigue con las demás cargas, en vez de reintentar la misma una y otra vez
           if (!r.frenada) saltadasAqui.add(c.n);
@@ -3076,6 +3094,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.72': 'Neumáticos: «Buscar gastados» mira siempre de nuevo (con el premium un viaje gasta mucho y el dato guardado se quedaba viejo). En el Almacén, si una carga no sale por neumáticos, se apunta su camión y aparece un enlace para cambiárselos.',
     '0.71': 'Neumáticos: solo se revisan los camiones aparcados (los que circulan no se pueden cambiar). En Garaje, «Buscar gastados entre los aparcados» los lista (clic para ir) y la serie con Espacio pasa solo por esos.',
     '0.70': 'Estación de servicio con camiones en varios países (va por pestañas): el panel muestra cuántos hay en cada país y, acabado uno, el Espacio pasa al siguiente país con camiones por repostar.',
     '0.69': 'Almacén escalonado: cuando no queda nada pendiente, la lista se recarga sola (como mucho una vez por minuto) y luego vigila el Almacén cada 30 s; al haber algo que hacer, se recarga.',
@@ -3204,7 +3223,7 @@
   const camionBien = (v, tipo) => v && Date.now() - v.t < 60 * 60 * 1000 && v.tipo === tipoTxt(tipo) && v.pct >= NEUM_MIN;
   // Solo los camiones aparcados (en carretera no se pueden cambiar). Se mira la página «Cambiar» de cada uno
   // que no se haya visto en 12 h (una lectura por camión, en fila) y se guarda la lista de gastados 5 min.
-  async function escanearNeumaticos(progreso = () => {}) {
+  async function escanearNeumaticos(progreso = () => {}, forzar = false) {
     const tipo = tipoNeumaticoQueToca();
     const { camiones } = await datosFlota(true);
     const aparcados = camiones.filter((c) => c.t && c.loc && c.loc !== 'En camino' && c.acc !== 'Conduciendo');
@@ -3213,7 +3232,8 @@
     for (const c of aparcados) {
       i++;
       let v = neumaticosT()[c.t];
-      if (!v || Date.now() - v.t > 60 * 60 * 1000) {
+      // Con el premium un solo viaje gasta mucho neumático: al buscar a mano se mira siempre de nuevo
+      if (forzar || !v || Date.now() - v.t > 10 * 60 * 1000) {
         progreso(`revisando ${i}/${aparcados.length}…`);
         const actual = leerNeumaticosCamion(await cargarDoc(`index.php?a=garage_truck_wtires&t=${c.t}`)).find((x) => x.actual);
         if (actual) { v = { tipo: actual.tipo, pct: actual.pct, t: Date.now() }; store.set('neumaticosT', { ...neumaticosT(), [c.t]: v }); }
@@ -3339,7 +3359,7 @@
     const prev = store.get('neumScan', null);
     if (prev && Date.now() - prev.t < 5 * 60 * 1000) pintarLista(prev.gastados, prev.aparcados);
     boton('🛞 Buscar gastados entre los aparcados', async (b) => {
-      const gastados = await escanearNeumaticos((t) => { b.textContent = `🛞 ${t}`; });
+      const gastados = await escanearNeumaticos((t) => { b.textContent = `🛞 ${t}`; }, true);
       pintarLista(gastados, store.get('neumScan', {}).aparcados || 0);
       b.textContent = gastados.length ? `🛞 Cambiar los ${gastados.length} (Espacio en cada uno)` : '🛞 Buscar otra vez';
       if (gastados.length) b.onclick = () => { location.href = `index.php?a=garage_truck_wtires&t=${gastados[0].t}`; };
