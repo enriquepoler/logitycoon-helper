@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.68
+// @version      0.69
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -856,6 +856,24 @@
       }
       cargas.forEach((c) => { c.fila.style.outline = ''; });
       clearTimeout(espera);
+      if (!s && CFG.vueltaEscalonada) {
+        // Nada pendiente: la lista se pone al día sola (recarga como mucho una vez por minuto) y luego
+        // se vuelve a mirar el Almacén cada 30 s; en cuanto haya algo que hacer, se recarga para verlo
+        const malas = saltadasAqui.size;
+        info.innerHTML = '<span class="lth-ok">Nada pendiente ✓</span> · la lista se pone al día sola' +
+          (malas ? `<br><span class="lth-mal">${malas} sin hacer (en rojo)</span>` : '') + '<br><b>Espacio</b>: recargar ya';
+        if (Date.now() - store.get('recargaVacia', 0) > 60 * 1000) {
+          store.set('recargaVacia', Date.now());
+          espera = setTimeout(() => location.reload(), 2500);
+        } else {
+          espera = setTimeout(async () => {
+            await refrescar();
+            const hay = elegirEscalonado(cargas.filter((c) => !saltadasAqui.has(c.n)));
+            if (hay) location.reload(); else { sig = elegir(); }
+          }, 30 * 1000);
+        }
+        return null;
+      }
       if (!s) {
         const malas = saltadasAqui.size;
         info.innerHTML = (malas ? `Fin de la lista · <span class="lth-mal">${malas} sin hacer</span>` : '<span class="lth-ok">Fin de la lista ✓</span>') +
@@ -3036,6 +3054,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.69': 'Almacén escalonado: cuando no queda nada pendiente, la lista se recarga sola (como mucho una vez por minuto) y luego vigila el Almacén cada 30 s; al haber algo que hacer, se recarga.',
     '0.68': 'Almacén escalonado: ya no da por lista una carga por tiempo estimado (eso reintentaba cargas hechas y las ponía en rojo); cuando toca, relee el Almacén y actúa con el estado real.',
     '0.67': 'Almacén escalonado: cada carga avanza en cuanto puede (conducir nada más acabar de cargar, descargar en cuanto llega), sin bloques ni recargas. Viajes: al llenarse una ciudad se marca solo el mejor viaje de la siguiente ciudad con hueco, así se llenan todas a golpe de Espacio.',
     '0.66': 'Almacén: las cargas en amarillo (frenadas, camioneros durmiendo) se aplazan unos segundos y se sigue con las demás, en vez de quedarse en bucle; si solo quedan esas, se reintentan solas.',
