@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.67
+// @version      0.68
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -813,7 +813,24 @@
     cargas.forEach((c) => { if (PASA_A[c.estado]) { const sg = segRow(c); if (sg !== null) c.listoEn = Date.now() + sg * 1000 + 1500; } });
     const segAccion = () => Math.round(54 * CFG.factorAcciones) + 2; // carga o descarga
     const segConducir = (c) => Math.round((isFinite(c.km) ? c.km : 1000) * CFG.minutosPorKm * 60 * CFG.factorConduccion) + 3;
-    const promover = () => cargas.forEach((c) => { if (PASA_A[c.estado] && c.listoEn && c.listoEn <= Date.now()) { c.estado = PASA_A[c.estado]; c.promovida = true; c.listoEn = null; } });
+    // Cuando toca, se relee el Almacén (una lectura) para saber el estado real: nunca se da nada por hecho
+    let refrescando = false;
+    const refrescar = async () => {
+      if (refrescando) return;
+      refrescando = true;
+      try {
+        const nuevas = Object.fromEntries(leerCargas(await cargarDoc('index.php?a=warehouse')).map((x) => [x.n, x]));
+        cargas.forEach((c) => {
+          const x = nuevas[c.n];
+          if (!x) { c.estado = 'Terminado'; c.listoEn = null; return; }
+          if (x.estado !== c.estado) { c.estado = x.estado; marcar(c, `ahora: ${x.estado.toLowerCase()}`, ''); }
+          const sg = segRow(x);
+          c.listoEn = PASA_A[c.estado] ? (sg !== null ? Date.now() + sg * 1000 + 1500 : Date.now() + 10000) : null;
+        });
+        guardarRonda(cargas);
+      } catch (e) { console.error('[LTH]', e); }
+      refrescando = false;
+    };
     const ORDEN_ESC = ['Cargado', 'Descargado', 'Llegado', 'Aceptado']; // primero lo que pone dinero en marcha y libera camiones
     const elegirEscalonado = (lista) => {
       for (const f of ORDEN_ESC) { const c = lista.find((x) => x.estado === f); if (c) return c; }
@@ -821,7 +838,6 @@
     };
     const elegir = () => {
       const ahora = Date.now();
-      if (CFG.vueltaEscalonada) promover();
       const libres = cargas.filter((c) => !saltadasAqui.has(c.n) && !(aplazadas[c.n] > ahora));
       let s = CFG.vueltaEscalonada ? elegirEscalonado(libres) : elegirSiguiente(libres, actual, faseRonda());
       if (CFG.vueltaEscalonada && !s) {
@@ -852,11 +868,11 @@
       if (s.esperando && s.escalonado) {
         const seg = Math.max(1, Math.round((s.listoEn - Date.now()) / 1000));
         info.innerHTML = `⏳ Siguiente lista: <b>#${c.numero}</b> (${c.estado.toLowerCase()} → ${PASA_A[c.estado]?.toLowerCase()}) en ~${seg} s` +
-          '<br><span class="lth-dim">Sigue sola cuando toque · Espacio = recargar la lista</span>';
-        // Si alguna aplazada vuelve antes, se despierta entonces
+          '<br><span class="lth-dim">Sigue sola cuando toque · Espacio = mirar ya</span>';
+        // Al llegar la hora se relee el Almacén y se sigue (si alguna aplazada vuelve antes, entonces)
         const aplz = Object.values(aplazadas).filter((t) => t > Date.now());
         const ms = Math.min(seg * 1000, ...(aplz.length ? [Math.min(...aplz) - Date.now() + 300] : []));
-        espera = setTimeout(() => { sig = elegir(); }, Math.max(500, ms));
+        espera = setTimeout(async () => { if (ms >= seg * 1000) await refrescar(); sig = elegir(); }, Math.max(500, ms));
         return { c, esperando: true };
       }
       if (s.esperando) {
@@ -973,6 +989,7 @@
       }
       if (repostarUrl) { store.set('repostarParaDescargar', Date.now()); location.href = repostarUrl; return; }
       if (sig?.reintentar) { Object.keys(aplazadas).forEach((k) => delete aplazadas[k]); sig = elegir(); return; }
+      if (sig?.esperando && CFG.vueltaEscalonada) { ocupado = true; await refrescar(); ocupado = false; sig = elegir(); return; }
       if (!sig || sig.esperando) { location.reload(); return; } // fin de la lista o esperando: recargar
       const c = sig.c;
       ocupado = true;
@@ -987,7 +1004,6 @@
           if (r.nuevo) c.estado = r.nuevo;
           if (c.estado === 'Cargando' || c.estado === 'Descargando') c.listoEn = Date.now() + segAccion() * 1000;
           if (c.estado === 'Conduciendo') c.listoEn = Date.now() + segConducir(c) * 1000;
-          c.promovida = false;
           marcar(c, r.txt, '#dcfce7');
           guardarRonda(cargas);
           if (c.estado !== 'Aceptado') actual = c.n; // tras asignar, la misma carga sigue (falta cargarla)
@@ -995,9 +1011,8 @@
           marcar(c, `${r.frenada ? '⏸' : '✗'} ${r.txt}`, r.sinCombustible ? '#fed7aa' : r.frenada ? '#fef9c3' : '#fee2e2');
           // Las frenadas no se saltan: se aplazan un rato (lo que falte para que despierten, o unos segundos)
           // y mientras se sigue con las demás cargas, en vez de reintentar la misma una y otra vez
-          // Una carga que dimos por lista por tiempo y aún no lo estaba: se aplaza, no se salta
-          if (!r.frenada && !c.promovida) saltadasAqui.add(c.n);
-          else aplazadas[c.n] = Date.now() + Math.max(c.promovida ? 6 : 8, despiertanEn() + 2) * 1000;
+          if (!r.frenada) saltadasAqui.add(c.n);
+          else aplazadas[c.n] = Date.now() + Math.max(8, despiertanEn() + 2) * 1000;
           actual = c.n;
           if (r.sinCombustible) {
             sinComb++;
@@ -3021,6 +3036,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.68': 'Almacén escalonado: ya no da por lista una carga por tiempo estimado (eso reintentaba cargas hechas y las ponía en rojo); cuando toca, relee el Almacén y actúa con el estado real.',
     '0.67': 'Almacén escalonado: cada carga avanza en cuanto puede (conducir nada más acabar de cargar, descargar en cuanto llega), sin bloques ni recargas. Viajes: al llenarse una ciudad se marca solo el mejor viaje de la siguiente ciudad con hueco, así se llenan todas a golpe de Espacio.',
     '0.66': 'Almacén: las cargas en amarillo (frenadas, camioneros durmiendo) se aplazan unos segundos y se sigue con las demás, en vez de quedarse en bucle; si solo quedan esas, se reintentan solas.',
     '0.65': 'Balance de camiones por ciudad rehecho: los camiones cargando cuentan para su destino y no para el origen, y el ajuste con el total ya no carga todo el sobrante a una sola ciudad (con la flota repartida salían camiones de más en Murcia). El garaje se relee cada 45 s.',
