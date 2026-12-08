@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.64
+// @version      0.66
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -792,6 +792,7 @@
 
   function vueltaDesdeLista(cargas) {
     const saltadasAqui = new Set();
+    const aplazadas = {}; // carga → hora hasta la que no se vuelve a intentar (frenadas, camioneros durmiendo)
     const info = nota('');
     const avisoComb = nota('');
     let ocupado = false, actual = null, espera = null, sinComb = 0;
@@ -802,7 +803,17 @@
       b.textContent = txt;
     };
     const elegir = () => {
-      const s = elegirSiguiente(cargas.filter((c) => !saltadasAqui.has(c.n)), actual, faseRonda());
+      const ahora = Date.now();
+      const s = elegirSiguiente(cargas.filter((c) => !saltadasAqui.has(c.n) && !(aplazadas[c.n] > ahora)), actual, faseRonda());
+      const enEspera = Object.values(aplazadas).filter((t) => t > ahora);
+      if (!s && enEspera.length) {
+        const seg = Math.max(1, Math.round((Math.min(...enEspera) - ahora) / 1000));
+        info.innerHTML = `⏸ ${enEspera.length} carga(s) en espera (camioneros durmiendo o el juego frenando) · la primera vuelve en ~${seg} s` +
+          '<br><b>Espacio</b>: reintentarlas ya';
+        clearTimeout(espera);
+        espera = setTimeout(() => { sig = elegir(); }, seg * 1000 + 300);
+        return { reintentar: true };
+      }
       cargas.forEach((c) => { c.fila.style.outline = ''; });
       clearTimeout(espera);
       if (!s) {
@@ -836,7 +847,7 @@
     };
     const mirarCansancio = async () => {
       // Al empezar el bloque de cargar o el de conducir (el camionero ya asignado también puede dormir)
-      const tocaMirar = (x) => x && !x.esperando && ['Aceptado', 'Cargado'].includes(x.c.estado) && faseRonda() !== x.c.estado;
+      const tocaMirar = (x) => x?.c && !x.esperando && ['Aceptado', 'Cargado'].includes(x.c.estado) && faseRonda() !== x.c.estado;
       if (!CFG.dormirBajoPct || !tocaMirar(sig)) return;
       try { cansados = await camionerosCansados(); } catch (e) { cansados = []; }
       if (cansados.length && tocaMirar(sig)) pintarDormir();
@@ -844,7 +855,7 @@
     mirarCansancio();
     // Antes de empezar a descargar, repostar (igual que al abrir las cargas)
     let repostarUrl = null;
-    if (sig && !sig.esperando) repostarAntes(sig.c, null).then((r) => {
+    if (sig?.c && !sig.esperando) repostarAntes(sig.c, null).then((r) => {
       if (!r) return;
       repostarUrl = r.url;
       info.innerHTML = `<b>Espacio</b>: ${r.txt}<br><span class="lth-dim">Después vuelves aquí a descargar · O abrir la carga · S saltar el repostaje</span>`;
@@ -925,6 +936,7 @@
         return;
       }
       if (repostarUrl) { store.set('repostarParaDescargar', Date.now()); location.href = repostarUrl; return; }
+      if (sig?.reintentar) { Object.keys(aplazadas).forEach((k) => delete aplazadas[k]); sig = elegir(); return; }
       if (!sig || sig.esperando) { location.reload(); return; } // fin de la lista o esperando: recargar
       const c = sig.c;
       ocupado = true;
@@ -942,7 +954,10 @@
           if (c.estado !== 'Aceptado') actual = c.n; // tras asignar, la misma carga sigue (falta cargarla)
         } else {
           marcar(c, `${r.frenada ? '⏸' : '✗'} ${r.txt}`, r.sinCombustible ? '#fed7aa' : r.frenada ? '#fef9c3' : '#fee2e2');
-          if (!r.frenada) saltadasAqui.add(c.n); // las frenadas siguen en la cola: vuelven al dar la vuelta
+          // Las frenadas no se saltan: se aplazan un rato (lo que falte para que despierten, o unos segundos)
+          // y mientras se sigue con las demás cargas, en vez de reintentar la misma una y otra vez
+          if (!r.frenada) saltadasAqui.add(c.n);
+          else aplazadas[c.n] = Date.now() + Math.max(8, despiertanEn() + 2) * 1000;
           actual = c.n;
           if (r.sinCombustible) {
             sinComb++;
@@ -958,7 +973,7 @@
       ocupado = false;
       sig = elegir();
       mirarCansancio();
-      if (sig && !sig.esperando && sig.c.estado === 'Llegado') {
+      if (sig?.c && !sig.esperando && sig.c.estado === 'Llegado') {
         repostarAntes(sig.c, faseRonda()).then((r) => { if (r) { repostarUrl = r.url; info.innerHTML = `<b>Espacio</b>: ${r.txt}`; } });
       }
     }
@@ -975,12 +990,12 @@
       if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
       const k = e.key.toLowerCase();
       if (e.code === 'Space') espacio();
-      else if (k === 'o' && sig) location.href = `index.php?a=freight&n=${sig.c.n}`;
+      else if (k === 'o' && sig?.c) location.href = `index.php?a=freight&n=${sig.c.n}`;
       else if (k === 'r') location.reload();
       else if (k === 's' && cansados.length) { cansados = []; sig = elegir(); }
       else if (k === 'z') buscarCansados();
       else if (k === 's' && repostarUrl) { repostarUrl = null; sig = elegir(); }
-      else if (k === 's' && sig && !sig.esperando) { saltadasAqui.add(sig.c.n); marcar(sig.c, 'saltada', ''); actual = sig.c.n; sig = elegir(); }
+      else if (k === 's' && sig?.c && !sig.esperando) { saltadasAqui.add(sig.c.n); marcar(sig.c, 'saltada', ''); actual = sig.c.n; sig = elegir(); }
       else return;
       e.preventDefault();
     });
@@ -2012,7 +2027,7 @@
   async function datosFlota(forzar = false) {
     const cache = forzar ? null : store.get('flota.cache', null);
     let camiones, personal, leido;
-    if (cache && Date.now() - cache.t < 2 * 60 * 1000) ({ camiones, personal } = cache), (leido = cache.t);
+    if (cache && Date.now() - cache.t < 45 * 1000) ({ camiones, personal } = cache), (leido = cache.t);
     else {
       camiones = []; personal = [];
       for (let p = 1; p <= 20; p++) {
@@ -2038,28 +2053,45 @@
   function balancePorCiudad({ camiones, personal, cargas }, extra = {}) {
     const b = {};
     const de = (x) => (b[x] = b[x] || { aqui: 0, llegan: 0, camioneros: 0, mozos: 0, aceptadas: 0 });
-    // Camión en su ciudad: cuenta ahí salvo que esté en carretera o cargando (ese ya cuenta por su carga, en el destino).
-    // Los que han llegado y aún no has descargado ya salen en su ciudad en el garaje: no se cuentan otra vez.
-    const ocupado = (c) => c.loc === 'En camino' || c.acc === 'Cargando';
-    camiones.filter((c) => c.loc && !ocupado(c)).forEach((c) => de(c.loc).aqui++);
-    // Llegando: solo las cargas cuyo camión aún no está en el destino
-    const ENRUTA = ['Cargando', 'Cargado', 'Conduciendo'];
-    cargas.filter((c) => ENRUTA.includes(c.estado) && c.destino).forEach((c) => { de(c.destino).llegan++; de(c.destino).camioneros++; });
-    // Un camión «Cargado» espera en su origen sin acción: el garaje lo da por libre allí, pero ya va hacia el destino
-    cargas.filter((c) => c.estado === 'Cargado' && c.origen && b[c.origen]?.aqui > 0).forEach((c) => { b[c.origen].aqui--; });
-    // Si un camión llega entre la lectura del garaje y la del almacén, saldría dos veces: nunca más camiones de los que tienes
+    const cuenta = (estados, campo) => {
+      const o = {};
+      cargas.filter((c) => estados.includes(c.estado) && c[campo]).forEach((c) => { o[c[campo]] = (o[c[campo]] || 0) + 1; });
+      return o;
+    };
+    // El Almacén manda (se lee al momento); el garaje solo dice dónde está aparcado cada camión.
+    // Un camión cargando o cargado sigue aparcado en su origen según el garaje (a veces con acción «Nada»),
+    // pero ya está comprometido: no cuenta en el origen, cuenta como «llegando» al destino.
+    const saliendo = cuenta(['Cargando', 'Cargado'], 'origen');
+    camiones.filter((c) => c.loc && c.loc !== 'En camino').forEach((c) => de(c.loc).aqui++);
+    Object.entries(saliendo).forEach(([x, n]) => { if (b[x]) b[x].aqui = Math.max(0, b[x].aqui - n); });
+    cargas.filter((c) => ['Cargando', 'Cargado', 'Conduciendo'].includes(c.estado) && c.destino)
+      .forEach((c) => { de(c.destino).llegan++; de(c.destino).camioneros++; });
+    // Cuadrar con el total de camiones (el garaje puede ir unos segundos por detrás del Almacén):
     const total = camiones.length;
-    let sobra = Object.values(b).reduce((a, v) => a + v.aqui + v.llegan, 0) - total;
-    Object.values(b).sort((p, q) => q.llegan - p.llegan).forEach((v) => { const q = Math.min(sobra, v.llegan); if (q > 0) { v.llegan -= q; v.camioneros -= q; sobra -= q; } });
-    // Y al revés: un camión que acaba de llegar puede salir aún «En camino» en el garaje con su carga ya «Llegado»:
-    // los que falten se ponen en la ciudad a la que han llegado
-    if (sobra < 0) {
-      const llegada = cargas.find((c) => ['Llegado', 'Descargando', 'Descargado'].includes(c.estado) && c.destino);
-      if (llegada) { de(llegada.destino).llegan += -sobra; de(llegada.destino).camioneros += -sobra; }
-    }
+    const suma = () => Object.values(b).reduce((a, v) => a + v.aqui + v.llegan, 0);
+    // · Sobran: camiones que el garaje aún ve aparcados pero ya han salido → se quitan de su ciudad de origen
+    const salidos = cuenta(['Conduciendo'], 'origen');
+    Object.entries(salidos).forEach(([x, n]) => {
+      const q = Math.min(suma() - total, n, b[x]?.aqui || 0);
+      if (q > 0) b[x].aqui -= q;
+    });
+    // · Faltan: camiones que ya han llegado pero el garaje aún ve en carretera → a la ciudad de su carga llegada.
+    //   Primero donde el garaje ve menos camiones aparcados de los que tiene que haber (llegados + saliendo).
+    const llegados = cuenta(['Llegado', 'Descargando', 'Descargado'], 'destino');
+    const aparcados = {};
+    camiones.filter((c) => c.loc && c.loc !== 'En camino').forEach((c) => { aparcados[c.loc] = (aparcados[c.loc] || 0) + 1; });
+    Object.entries(llegados).forEach(([x, n]) => {
+      const q = Math.min(total - suma(), Math.max(0, n + (saliendo[x] || 0) - (aparcados[x] || 0)));
+      if (q > 0) de(x).aqui += q;
+    });
+    Object.entries(llegados).sort((p, q) => q[1] - p[1]).forEach(([x, n]) => {
+      const q = Math.min(total - suma(), n);
+      if (q > 0) de(x).aqui += q;
+    });
     personal.filter((e) => e.acc === 'Nada').forEach((e) => { if (e.rol === 'Camionero') de(e.loc).camioneros++; else if (e.rol === 'Empleado') de(e.loc).mozos++; });
     cargas.filter((c) => c.estado === 'Aceptado' && c.origen).forEach((c) => de(c.origen).aceptadas++);
     Object.entries(extra).forEach(([x, n]) => { de(x).aceptadas += n; });
+    delete b['En camino'];
     return b;
   }
   function htmlBalance(b) {
@@ -2924,6 +2956,8 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.66': 'Almacén: las cargas en amarillo (frenadas, camioneros durmiendo) se aplazan unos segundos y se sigue con las demás, en vez de quedarse en bucle; si solo quedan esas, se reintentan solas.',
+    '0.65': 'Balance de camiones por ciudad rehecho: los camiones cargando cuentan para su destino y no para el origen, y el ajuste con el total ya no carga todo el sobrante a una sola ciudad (con la flota repartida salían camiones de más en Murcia). El garaje se relee cada 45 s.',
     '0.64': 'Almacén: botón «😴 Dormir camioneros cansados (Z)» para buscarlos cuando quieras; luego cada Espacio duerme a uno.',
     '0.63': 'Traslados: ya no pide mozos en ciudades a las que solo llegan camiones (el mozo viaja con la carga); solo si hay enfermos o más camiones aparcados que mozos.',
     '0.62': 'Descanso: el tiempo de dormir es proporcional al cansancio (~1,85 s por cada % que falta con el premium); el aviso de cuándo despiertan usa ese cálculo.',
