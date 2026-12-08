@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.72
+// @version      0.73
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -798,9 +798,33 @@
     const saltadasAqui = new Set();
     const aplazadas = {}; // carga → hora hasta la que no se vuelve a intentar (frenadas, camioneros durmiendo)
     const info = nota('');
-    const avisoComb = nota('');
-    const avisoNeum = nota('');
-    let ocupado = false, actual = null, espera = null, sinComb = 0;
+    // Bloqueos: por qué no ha podido salir cada carga, y cómo arreglarlo (botón o Espacio al final)
+    const cajaBloq = nota('');
+    const bloq = { combustible: new Set(), neumaticos: new Map(), descanso: new Set(), otros: new Map() };
+    const hayBloqueos = () => bloq.combustible.size + bloq.neumaticos.size + bloq.descanso.size > 0;
+    function arreglar(cual) {
+      const que = cual || (bloq.neumaticos.size ? 'neumaticos' : bloq.combustible.size ? 'combustible' : bloq.descanso.size ? 'descanso' : null);
+      if (que === 'neumaticos') {
+        const gastados = [...bloq.neumaticos.entries()].map(([t, g]) => ({ t, ...g }));
+        cajaBloq.innerHTML += '<br><span class="lth-dim">Comprobando almacén de neumáticos…</span>';
+        prepararPlanNeumaticos(gastados).then(irConPlan);
+      } else if (que === 'combustible') {
+        store.set('repostarParaDescargar', Date.now()); // al acabar de repostar, el Espacio vuelve aquí
+        location.href = 'index.php?a=fuelstation';
+      } else if (que === 'descanso') buscarCansados();
+    }
+    function pintarBloqueos() {
+      const filas = [];
+      if (bloq.neumaticos.size) filas.push(['neumaticos', `🛞 <b>${bloq.neumaticos.size}</b> sin neumáticos para salir (${[...bloq.neumaticos.values()].map((g) => `${g.nombre} ${isFinite(g.pct) ? `${g.pct} %` : ''}`).join(', ')})`, 'Cambiarlos (y comprar si faltan)']);
+      if (bloq.combustible.size) filas.push(['combustible', `⛽ <b>${bloq.combustible.size}</b> sin combustible para el viaje`, 'Ir a repostar (vuelve aquí)']);
+      if (bloq.descanso.size) filas.push(['descanso', `😴 <b>${bloq.descanso.size}</b> con el camionero sin descanso`, 'Mandar a dormir a los cansados']);
+      const otros = [...bloq.otros.values()];
+      cajaBloq.innerHTML = !filas.length && !otros.length ? '' : '<b>Bloqueadas</b>' +
+        filas.map(([k, txt, acc]) => `<br>${txt} <button data-arreglar="${k}" style="margin-left:4px;background:#0ea5e9;color:#fff;border:0;border-radius:4px;padding:1px 6px;cursor:pointer">${acc}</button>`).join('') +
+        (otros.length ? `<br><span class="lth-mal">✗ ${otros.length} otra(s)</span>: ${[...new Set(otros)].slice(0, 3).join(' · ')}` : '');
+      cajaBloq.querySelectorAll('[data-arreglar]').forEach((x) => { x.onclick = () => arreglar(x.dataset.arreglar); });
+    }
+    let ocupado = false, actual = null, espera = null;
     const marcar = (c, txt, color) => {
       c.fila.style.background = color;
       let b = c.fila.querySelector('.lth-lista');
@@ -861,6 +885,10 @@
         // Nada pendiente: la lista se pone al día sola (recarga como mucho una vez por minuto) y luego
         // se vuelve a mirar el Almacén cada 30 s; en cuanto haya algo que hacer, se recarga para verlo
         const malas = saltadasAqui.size;
+        if (hayBloqueos()) {
+          info.innerHTML = '<span class="lth-mal">Solo quedan cargas bloqueadas</span><br><b>Espacio</b>: ir a arreglarlas (ver abajo)';
+          return null;
+        }
         info.innerHTML = '<span class="lth-ok">Nada pendiente ✓</span> · la lista se pone al día sola' +
           (malas ? `<br><span class="lth-mal">${malas} sin hacer (en rojo)</span>` : '') + '<br><b>Espacio</b>: recargar ya';
         if (Date.now() - store.get('recargaVacia', 0) > 60 * 1000) {
@@ -996,15 +1024,14 @@
             const scan = store.get('neumScan', null) || { gastados: [], aparcados: 0 };
             const gastados = [...scan.gastados.filter((g) => g.t !== tid), { t: tid, nombre, loc: c.origen, tipo: '?', pct }];
             store.set('neumScan', { ...scan, t: Date.now(), gastados });
-            avisoNeum.innerHTML = `🛞 <b>${gastados.length}</b> camión(es) sin neumáticos para salir: ${gastados.map((g) => `<a href="index.php?a=garage_truck_wtires&t=${g.t}" style="color:inherit">${g.nombre}</a>`).join(', ')}` +
-              '<br><span class="lth-dim">Clic en uno: Espacio monta el mejor juego y pasa al siguiente (si no hay juegos, cómpralos)</span>';
+            bloq.neumaticos.set(tid, { nombre, loc: c.origen, tipo: '?', pct });
           }
         } catch (e) { console.error('[LTH]', e); }
         return { ok: false, txt: `🛞 ${textoRespuesta(html)}`, neum: true };
       }
       // Camionero durmiendo o sin descanso: la carga sigue en la cola (vuelve cuando despierte)
       if (respuestaMala(html) && /dorm|descans|cansad|sueño|energ/i.test(textoRespuesta(html))) {
-        return { ok: false, frenada: true, txt: `${textoRespuesta(html)}${despiertanEn() ? ` · despiertan en ~${despiertanEn()} s` : ' · Z: mandar a dormir a los cansados'}` };
+        return { ok: false, frenada: true, descanso: true, txt: `${textoRespuesta(html)}${despiertanEn() ? ` · despiertan en ~${despiertanEn()} s` : ' · Z: mandar a dormir a los cansados'}` };
       }
       if (respuestaMala(html)) return textoRespuesta(html) ? { ok: false, txt: (c.asignada && fase === 'Aceptado' ? 'asignada, pero al cargar: ' : '') + textoRespuesta(html) } : { ok: false, frenada: true, txt: 'frenada por el juego (demasiadas seguidas): vuelve al final de la pasada' };
       return { ok: true, txt: `${fase === 'Aceptado' ? 'cargando' : ACCION_LISTA[fase].despues.toLowerCase()} ✓${extra}`, nuevo: fase === 'Aceptado' ? 'Cargando' : ACCION_LISTA[fase].despues };
@@ -1025,6 +1052,7 @@
       }
       if (repostarUrl) { store.set('repostarParaDescargar', Date.now()); location.href = repostarUrl; return; }
       if (sig?.reintentar) { Object.keys(aplazadas).forEach((k) => delete aplazadas[k]); sig = elegir(); return; }
+      if (!sig && hayBloqueos()) { arreglar(); return; } // nada más que hacer: a arreglar lo que bloquea
       if (sig?.esperando && CFG.vueltaEscalonada) { ocupado = true; await refrescar(); ocupado = false; sig = elegir(); return; }
       if (!sig || sig.esperando) { location.reload(); return; } // fin de la lista o esperando: recargar
       const c = sig.c;
@@ -1050,11 +1078,10 @@
           if (!r.frenada) saltadasAqui.add(c.n);
           else aplazadas[c.n] = Date.now() + Math.max(8, despiertanEn() + 2) * 1000;
           actual = c.n;
-          if (r.sinCombustible) {
-            sinComb++;
-            avisoComb.innerHTML = `<span class="lth-mal">⛽ ${sinComb} carga(s) sin combustible para el viaje</span>: no se han mandado a conducir<br>` +
-              '<span class="lth-dim">Repóstalas en la Estación de servicio y recarga el Almacén</span>';
-          }
+          if (r.sinCombustible) bloq.combustible.add(c.n);
+          else if (r.descanso) bloq.descanso.add(c.n);
+          else if (!r.neum && !r.frenada) bloq.otros.set(c.n, r.txt);
+          pintarBloqueos();
         }
       } catch (e) {
         console.error('[LTH]', e);
@@ -1685,6 +1712,7 @@
         nota(`<span class="lth-mal">🛞 El cambio no se ha hecho (sigue al ${pct} %)</span>: revisa el aviso del juego`);
       } else {
         store.set('neumaticosT', { ...neumaticosT(), [actual]: { tipo: serie.tipo, pct: isFinite(pct) ? Math.round(pct) : serie.pct, t: Date.now() } });
+        marcarNeumaticoHecho(actual);
         const aviso = nota('🛞 Neumáticos cambiados ✓ · abriendo el siguiente camión…');
         siguienteCamionNeumaticos(actual).then((s) => {
           if (s) location.href = `index.php?a=garage_truck_wtires&t=${s}`;
@@ -3094,6 +3122,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.73': 'Neumáticos: cola fija (ya no se salta camiones), búsqueda reutilizada 2 min, y si faltan juegos te lleva a comprar justo los que faltan y de ahí a cambiarlos. Almacén: recuadro «Bloqueadas» con el motivo (neumáticos, combustible, descanso u otro) y un botón para arreglar cada uno; al acabar la lista, el Espacio te lleva a arreglarlas.',
     '0.72': 'Neumáticos: «Buscar gastados» mira siempre de nuevo (con el premium un viaje gasta mucho y el dato guardado se quedaba viejo). En el Almacén, si una carga no sale por neumáticos, se apunta su camión y aparece un enlace para cambiárselos.',
     '0.71': 'Neumáticos: solo se revisan los camiones aparcados (los que circulan no se pueden cambiar). En Garaje, «Buscar gastados entre los aparcados» los lista (clic para ir) y la serie con Espacio pasa solo por esos.',
     '0.70': 'Estación de servicio con camiones en varios países (va por pestañas): el panel muestra cuántos hay en cada país y, acabado uno, el Espacio pasa al siguiente país con camiones por repostar.',
@@ -3172,7 +3201,17 @@
     const comprados = { n: 0 };
     const info = nota('');
     const tienes = () => num((cajaDe(tipo)?.c.textContent.match(/Tienes: (\d+)/) || [])[1]);
+    // Con plan de cambio: comprar justo los que faltan y luego ir a cambiarlos
+    const plan = planNeumaticos();
+    const conPlan = plan && plan.comprar > 0;
+    if (conPlan) tipo = plan.tipo;
+    const pintarPlan = () => {
+      const quedan = Math.max(0, plan.comprar - comprados.n);
+      info.innerHTML = `🛞 Para cambiar ${plan.cola.length} camión(es) faltan juegos de <b>${tipo}</b>: comprados <b>${comprados.n} / ${plan.comprar}</b>` +
+        (quedan ? `<br><b>Espacio</b>: comprar uno (2.000 €) · faltan ${quedan}` : '<br><span class="lth-ok">Comprados ✓</span> · <b>Espacio</b>: ir a cambiarlos');
+    };
     const pintar = () => {
+      if (conPlan) return pintarPlan();
       const x = cajaDe(tipo);
       document.querySelectorAll('.lth-neu-sel').forEach((e) => { e.style.outline = ''; e.classList.remove('lth-neu-sel'); });
       if (x) { x.c.classList.add('lth-neu-sel'); x.c.style.outline = '3px solid #3b82f6'; }
@@ -3191,6 +3230,15 @@
       if (k === 'i' || k === 'v') { tipo = k === 'i' ? 'invierno' : 'verano'; store.set('neumaticoElegido', tipo); pintar(); return; }
       if (e.code !== 'Space') return;
       e.preventDefault();
+      if (conPlan) {
+        if (comprados.n >= plan.comprar) { const p = planNeumaticos(); p.comprar = 0; store.set('neumPlan', p); irConPlan(p); return; }
+        const x = cajaDe(tipo);
+        if (!x || x.b.disabled) return;
+        x.b.click();
+        comprados.n++;
+        setTimeout(pintar, 600);
+        return;
+      }
       const t = tienes();
       if (camiones && isFinite(t) && t >= camiones) { pintar(); return; } // ya hay uno por camión
       const x = cajaDe(tipo);
@@ -3244,7 +3292,28 @@
     store.set('neumScan', { t: Date.now(), gastados, aparcados: aparcados.length });
     return gastados;
   }
+  // Plan de cambio: la cola de camiones a cambiar, los ya hechos y cuántos juegos faltan por comprar.
+  // Con cola fija el «siguiente» es siempre el mismo venga de donde venga (antes podía saltarse alguno).
+  async function stockNeumaticos(tipoT) {
+    const doc = await cargarDoc('index.php?a=company_tires');
+    return [...doc.querySelectorAll('tr[id^="row-tires"]')].filter((r) => r.cells[1]?.textContent.trim() === tipoT && num(r.cells[2]?.textContent) >= NEUM_MIN).length;
+  }
+  async function prepararPlanNeumaticos(gastados) {
+    const tipo = tipoNeumaticoQueToca();
+    const stock = await stockNeumaticos(tipoTxt(tipo));
+    const plan = { t: Date.now(), tipo, cola: gastados.map((g) => g.t), nombres: Object.fromEntries(gastados.map((g) => [g.t, g.nombre])), hechos: {}, comprar: Math.max(0, gastados.length - stock), stock };
+    store.set('neumPlan', plan);
+    return plan;
+  }
+  const planNeumaticos = () => { const p = store.get('neumPlan', null); return p && Date.now() - p.t < 60 * 60 * 1000 ? p : null; };
+  const marcarNeumaticoHecho = (t) => { const p = planNeumaticos(); if (p) { p.hechos[t] = true; store.set('neumPlan', p); } };
+  function irConPlan(plan) {
+    if (plan.comprar > 0) { store.set('neumaticoElegido', plan.tipo); location.href = 'index.php?a=shopcompany'; }
+    else if (plan.cola.length) location.href = `index.php?a=garage_truck_wtires&t=${plan.cola.find((t) => !plan.hechos[t]) || plan.cola[0]}`;
+  }
   async function siguienteCamionNeumaticos(actual) {
+    const plan = planNeumaticos();
+    if (plan) return plan.cola.find((t) => !plan.hechos[t] && t !== actual) || null;
     let scan = store.get('neumScan', null);
     if (!scan || Date.now() - scan.t > 5 * 60 * 1000) scan = { gastados: await escanearNeumaticos() };
     const tipo = tipoNeumaticoQueToca();
@@ -3265,7 +3334,7 @@
       (actual ? `Lleva ${actual.tipo.toLowerCase()} al ${actual.pct} %` : 'No veo el juego actual') +
       (!hayQueCambiar ? ' <span class="lth-ok">✓ bien</span><br><b>Espacio</b>: siguiente camión'
         : mejor ? `<br><b>Espacio</b>: montar ${mejor.tipo.toLowerCase()} al ${mejor.pct} % y pasar al siguiente`
-          : `<br><span class="lth-mal">No te quedan juegos de ${tipo} en el almacén</span> → cómpralos en la Tienda general`));
+          : `<br><span class="lth-mal">No te quedan juegos de ${tipo} en el almacén</span><br><b>Espacio</b>: ir a comprar los que faltan y volver`));
     const siguiente = async () => {
       info.innerHTML += '<br><span class="lth-dim">Buscando el siguiente…</span>';
       const s = await siguienteCamionNeumaticos(t);
@@ -3278,7 +3347,16 @@
       e.preventDefault();
       if (ocupado) return;
       if (!hayQueCambiar) { ocupado = true; siguiente(); return; }
-      if (!mejor || mejor.b.disabled) return;
+      if (!mejor) {
+        // Sin juegos en el almacén: a comprar los que faltan de la cola y de vuelta aquí
+        const p = planNeumaticos() || { t: Date.now(), tipo, cola: [t], nombres: {}, hechos: {} };
+        p.comprar = Math.max(1, p.cola.filter((x) => !p.hechos[x]).length);
+        store.set('neumPlan', p);
+        store.set('neumaticoElegido', tipo);
+        location.href = 'index.php?a=shopcompany';
+        return;
+      }
+      if (mejor.b.disabled) return;
       ocupado = true;
       // Tras el cambio, el juego lleva a la ficha del camión: allí se recoge esta marca y se sigue con el siguiente
       store.set('neumSerie', { t, tipo: mejor.tipo, pct: mejor.pct, ts: Date.now() });
@@ -3287,6 +3365,7 @@
         const st = (document.getElementById('status')?.textContent || '').replace(/\s+/g, ' ').trim();
         if (/error|no puedes|no tienes|no se puede/i.test(st)) { ocupado = false; nota(`<span class="lth-mal">${st}</span>`); return; }
         store.set('neumaticosT', { ...neumaticosT(), [t]: { tipo: mejor.tipo, pct: mejor.pct, t: Date.now() } });
+        marcarNeumaticoHecho(t);
         siguiente();
       }, 300));
       mejor.b.click();
@@ -3358,12 +3437,22 @@
     };
     const prev = store.get('neumScan', null);
     if (prev && Date.now() - prev.t < 5 * 60 * 1000) pintarLista(prev.gastados, prev.aparcados);
-    boton('🛞 Buscar gastados entre los aparcados', async (b) => {
-      const gastados = await escanearNeumaticos((t) => { b.textContent = `🛞 ${t}`; }, true);
+    // Lo buscado hace menos de 2 min se reutiliza (para saber cuántos comprar sin esperar); «Mirar de nuevo» fuerza
+    const buscar = async (b, forzar) => {
+      const previo = store.get('neumScan', null);
+      const reciente = !forzar && previo && Date.now() - previo.t < 2 * 60 * 1000;
+      const gastados = reciente ? previo.gastados : await escanearNeumaticos((t) => { b.textContent = `🛞 ${t}`; }, true);
       pintarLista(gastados, store.get('neumScan', {}).aparcados || 0);
-      b.textContent = gastados.length ? `🛞 Cambiar los ${gastados.length} (Espacio en cada uno)` : '🛞 Buscar otra vez';
-      if (gastados.length) b.onclick = () => { location.href = `index.php?a=garage_truck_wtires&t=${gastados[0].t}`; };
-    });
+      if (reciente) lista.innerHTML += `<br><span class="lth-dim">(visto hace ${Math.round((Date.now() - previo.t) / 1000)} s)</span>`;
+      if (!gastados.length) { b.textContent = '🛞 Buscar otra vez'; b.onclick = () => buscar(b, true); return; }
+      b.textContent = '🛞 Comprobando almacén de neumáticos…';
+      const plan = await prepararPlanNeumaticos(gastados);
+      lista.innerHTML += `<br>En el almacén: <b>${plan.stock}</b> juego(s) de ${plan.tipo} buenos` + (plan.comprar ? ` · <span class="lth-mal">faltan ${plan.comprar}</span>` : ' ✓');
+      b.textContent = plan.comprar ? `🛞 Comprar ${plan.comprar} y cambiar los ${gastados.length}` : `🛞 Cambiar los ${gastados.length} (Espacio en cada uno)`;
+      b.onclick = () => irConPlan(plan);
+    };
+    const bBuscar = boton('🛞 Buscar gastados entre los aparcados', (b) => buscar(b, false));
+    boton('↻ Mirar neumáticos de nuevo', () => buscar(bBuscar, true)).classList.add('lth-sec');
   }
 
 
