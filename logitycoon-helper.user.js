@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.73
+// @version      0.74
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -2325,14 +2325,15 @@
     return viajes;
   }
   // Búsqueda: primero las ciudades que, según los viajes que salen de casa, están más cerca de casa
-  async function rutaACasa(origen, tipo, aviso) {
-    const casa = CFG.ciudadSede;
-    aviso('buscando el país de la sede…');
+  const rutaACasa = (origen, tipo, aviso) => rutaA(CFG.ciudadSede, origen, tipo, aviso);
+  async function rutaA(casa, origen, tipo, aviso) {
+    aviso(`buscando dónde está ${casa}…`);
     const paisCasa = await paisDeCiudad(casa);
-    if (!paisCasa) return { error: `No encuentro la ciudad «${casa}» en el juego (revisa el nombre en Ajustes)` };
+    if (!paisCasa) return { error: `No encuentro la ciudad «${casa}» en el juego (revisa el nombre)` };
+    if (normCiudad(origen.nombre) === normCiudad(casa)) return { tramos: [], lecturas: 0 };
     const paisOrigen = origen.pais || await paisDeCiudad(origen.nombre);
     if (!paisOrigen) return { error: `No encuentro la ciudad «${origen.nombre}»` };
-    aviso('leyendo distancias desde casa…');
+    aviso(`leyendo distancias desde ${casa}…`);
     // Distancia aproximada a casa = km de los viajes que salen de casa hacia esa ciudad (la carretera es la misma)
     const dist = { [normCiudad(casa)]: 0 };
     (await viajesDesde(casa, paisCasa)).forEach((v) => { const k = normCiudad(v.destino); dist[k] = Math.min(dist[k] ?? Infinity, v.km); });
@@ -2359,7 +2360,14 @@
     }
     return { error: `No he encontrado ruta a ${casa} en ${lecturas} ciudades (prueba más tarde: los viajes se renuevan cada ~90 min)` };
   }
-  // En Viajes: botón para calcular la ruta y, si hay plan, marcar el tramo que toca
+  // En Viajes: ruta a casa o a cualquier ciudad (p. ej. el origen de un proyecto), con cuántos camiones mandar.
+  // El plan se guarda; cada vez que entras en Viajes se marca el tramo que toca (Enter acepta) hasta completar
+  // los camiones pedidos en ese tramo.
+  const tramoClave = (t) => `${normCiudad(t.salida)}>${normCiudad(t.destino)}`;
+  const filaDeTramo = (todas, p) => {
+    const pendientes = p.tramos.filter((t) => !p.camiones || (p.aceptados?.[tramoClave(t)] || 0) < p.camiones);
+    return todas.find((y) => (!p.tipo || y.f.tipo === p.tipo) && pendientes.some((t) => tramoClave(t) === tramoClave({ salida: y.f.salida, destino: y.f.destino })));
+  };
   function panelVolverCasa(todas) {
     let caja = document.getElementById('lth-casa');
     if (!caja) { caja = nota(''); caja.id = 'lth-casa'; }
@@ -2367,56 +2375,117 @@
     const cuenta = {};
     todas.forEach((x) => { cuenta[x.f.salida] = (cuenta[x.f.salida] || 0) + 1; });
     const origen = Object.entries(cuenta).sort((a, b) => b[1] - a[1])[0]?.[0];
-    if (origen && normCiudad(origen) === normCiudad(CFG.ciudadSede)) {
-      store.set('planCasa', null);
-      caja.innerHTML = `🏠 <span class="lth-ok">Ya estás en ${CFG.ciudadSede} ✓</span>`;
-      return;
-    }
-    const plan = store.get('planCasa', null);
-    const tipo = (() => { const c = {}; todas.forEach((x) => { c[x.f.tipo] = (c[x.f.tipo] || 0) + 1; }); return Object.entries(c).sort((a, b) => b[1] - a[1])[0]?.[0]; })();
+    const tipoFlota = (() => { const c = {}; todas.forEach((x) => { c[x.f.tipo] = (c[x.f.tipo] || 0) + 1; }); return Object.entries(c).sort((a, b) => b[1] - a[1])[0]?.[0]; })();
+    let plan = store.get('planCasa', null);
+    // Ruta a casa cumplida: la flota ya está allí
+    if (plan && !plan.destino && origen && normCiudad(origen) === normCiudad(CFG.ciudadSede)) { store.set('planCasa', null); plan = null; }
+    const destino = plan?.destino || CFG.ciudadSede;
     const pintarPlan = () => {
       const p = store.get('planCasa', null);
       if (!p) return '';
-      const fil = todas.find((x) => p.tramos.some((t) => normCiudad(t.salida) === normCiudad(x.f.salida) && normCiudad(t.destino) === normCiudad(x.f.destino)));
+      const fil = filaDeTramo(todas, p);
       const min = (t) => (CFG.minutosFijos * CFG.factorAcciones + t.km * CFG.minutosPorKm * CFG.factorConduccion);
-      return `<br>${p.tramos.map((t, i) => `${i + 1}) <b>${t.salida} → ${t.destino}</b> · ${fmt(t.km)} km · ${fmt(netoViaje(t.pago, t.km))} € · ~${Math.ceil(min(t))} min`).join('<br>')}` +
-        `<br><span class="lth-dim">Total ${fmt(p.tramos.reduce((a, t) => a + netoViaje(t.pago, t.km), 0))} € por camión</span>` +
+      const hecho = (t) => p.camiones ? ` · <b>${p.aceptados?.[tramoClave(t)] || 0}/${p.camiones}</b>` : '';
+      return `<br>${p.tramos.map((t, i) => `${i + 1}) <b>${t.salida} → ${t.destino}</b> · ${fmt(t.km)} km · ${fmt(netoViaje(t.pago, t.km))} € · ~${Math.ceil(min(t))} min${hecho(t)}`).join('<br>')}` +
+        (p.tipo && p.tipo !== tipoFlota ? `<br><span class="lth-mal">Viajes de tipo ${p.tipo}: necesitas remolques ${p.tipo} libres donde empieza la ruta (${p.origen})</span>` : '') +
+        `<br><span class="lth-dim">Total ${fmt(p.tramos.reduce((a, t) => a + netoViaje(t.pago, t.km), 0))} € por camión${p.camiones ? ` · ${p.camiones} camión(es)` : ''}</span>` +
         (fil ? '<br><span class="lth-ok">Tramo disponible aquí: marcado (Enter acepta)</span>' : '');
     };
-    caja.innerHTML = `🏠 <b>Volver a ${CFG.ciudadSede}</b>` + pintarPlan();
-    const b = document.createElement('button');
-    b.textContent = plan ? 'Recalcular ruta a casa' : 'Calcular ruta a casa';
-    b.style.cssText = 'display:block;margin-top:4px;background:#0ea5e9;color:#fff;border:0;border-radius:5px;padding:4px 8px;cursor:pointer';
-    const cancelar = document.createElement('button');
-    cancelar.textContent = 'Olvidar la ruta';
-    cancelar.style.cssText = 'display:block;margin-top:4px;background:#6b7280;color:#fff;border:0;border-radius:5px;padding:4px 8px;cursor:pointer';
-    cancelar.onclick = () => { store.set('planCasa', null); panelVolverCasa(todas); };
-    b.onclick = async () => {
-      if (!origen) return;
+    caja.innerHTML = `${plan?.destino ? '📍' : '🏠'} <b>${plan?.destino ? `Ruta a ${plan.destino}` : `Volver a ${CFG.ciudadSede}`}</b>` +
+      (plan?.motivo ? ` <span class="lth-dim">(${plan.motivo})</span>` : '') + pintarPlan();
+    const boton2 = (txt, color, fn) => {
+      const b = document.createElement('button');
+      b.textContent = txt;
+      b.style.cssText = `display:block;margin-top:4px;background:${color};color:#fff;border:0;border-radius:5px;padding:4px 8px;cursor:pointer`;
+      b.onclick = () => fn(b);
+      caja.appendChild(b);
+      return b;
+    };
+    const calcular = async (b, dest, opciones = {}) => {
+      const desde = opciones.origen || origen || CFG.ciudadSede;
+      const tipo = opciones.tipo || tipoFlota;
       b.disabled = true;
-      const r = await rutaACasa({ nombre: origen }, tipo, (t) => { b.textContent = `🏠 ${t}`; });
-      if (r.error) { caja.innerHTML = `🏠 <span class="lth-mal">${r.error}</span>`; return; }
-      store.set('planCasa', { t: Date.now(), tramos: r.tramos });
+      const r = await rutaA(dest, { nombre: desde }, tipo, (t) => { b.textContent = `${opciones.destino ? '📍' : '🏠'} ${t}`; });
+      if (r.error) { caja.innerHTML += `<br><span class="lth-mal">${r.error}</span>`; b.disabled = false; return; }
+      store.set('planCasa', { t: Date.now(), tramos: r.tramos, destino: opciones.destino || null, camiones: opciones.camiones || 0, tipo: opciones.tipo || null, origen: desde, motivo: opciones.motivo || '', aceptados: {} });
       panelVolverCasa(todas);
       marcarTramoCasa(todas);
     };
-    caja.appendChild(b);
-    if (plan) caja.appendChild(cancelar);
+    boton2(plan && !plan.destino ? 'Recalcular ruta a casa' : 'Calcular ruta a casa', '#0ea5e9', (b) => calcular(b, CFG.ciudadSede));
+    boton2('📍 Ruta a otra ciudad…', '#0ea5e9', (b) => {
+      const dest = (W.prompt('¿A qué ciudad quieres llevar camiones? (como sale en el juego, p. ej. Cork)', plan?.destino || '') || '').trim();
+      if (!dest) return;
+      const n = parseInt(W.prompt('¿Cuántos camiones? (0 = sin límite)', plan?.camiones || 0), 10) || 0;
+      const tipo = (W.prompt(`¿Tipo de viaje/remolque? (${tipoFlota} = el de tu flota; Defecto para los proyectos)`, tipoFlota) || tipoFlota).trim();
+      const desde = (W.prompt('¿Desde qué ciudad salen?', origen || CFG.ciudadSede) || origen || CFG.ciudadSede).trim();
+      calcular(b, dest, { destino: dest, camiones: n, tipo, origen: desde });
+    });
+    if (plan) boton2('Olvidar la ruta', '#6b7280', () => { store.set('planCasa', null); panelVolverCasa(todas); });
+    // Pedido desde la página de un proyecto: calcularlo al entrar
+    const pend = store.get('planPendiente', null);
+    if (pend && Date.now() - pend.t < 10 * 60 * 1000) {
+      store.set('planPendiente', null);
+      const b = boton2(`📍 Calculando ruta a ${pend.destino}…`, '#0ea5e9', () => {});
+      calcular(b, pend.destino, { destino: pend.destino, camiones: pend.camiones, tipo: pend.tipo, origen: pend.origen || origen, motivo: pend.motivo });
+    }
   }
   function marcarTramoCasa(todas) {
     const p = store.get('planCasa', null);
     if (!p) return;
-    const x = todas.find((y) => p.tramos.some((t) => normCiudad(t.salida) === normCiudad(y.f.salida) && normCiudad(t.destino) === normCiudad(y.f.destino)));
+    const x = filaDeTramo(todas, p);
     if (!x) return;
     x.r.style.outline = '3px solid #0ea5e9';
     x.radio.checked = true;
     elegir(x.lista, x.radio);
+    store.set('tramoMarcado', tramoClave({ salida: x.f.salida, destino: x.f.destino }));
+  }
+  // Al aceptar el tramo marcado se cuenta; con el número de camiones pedido completo, se pasa al siguiente
+  function contarTramoAceptado(respuesta) {
+    const p = store.get('planCasa', null);
+    const k = store.get('tramoMarcado', null);
+    if (!p || !k || !p.camiones || !/FREIGHT_ACCEPTED/.test(respuesta || '')) return;
+    const [salida, destino] = (store.get('viajeElegido', null)?.firma || '').split('|');
+    if (!salida || tramoClave({ salida, destino }) !== k) return;
+    p.aceptados = { ...(p.aceptados || {}), [k]: (p.aceptados?.[k] || 0) + 1 };
+    store.set('planCasa', p);
+    if (p.aceptados[k] >= p.camiones) {
+      // Tramo completo: se desmarca para no aceptar de más
+      store.set('viajeElegido', null);
+      store.set('tramoMarcado', null);
+      setTimeout(() => listas.forEach((l) => l.filas.forEach((y) => { y.radio.checked = false; y.r.classList.remove('clicked'); y.r.style.outline = ''; })), 120);
+    }
+    const caja = document.getElementById('lth-casa');
+    if (caja) caja.querySelector('.lth-ok')?.insertAdjacentHTML('afterend', ` <b>${p.aceptados[k]}/${p.camiones}</b>`);
+  }
+
+  // Página de un proyecto de la corporación: «Llevar N camiones a <origen>» calcula la ruta en Viajes
+  function mejorarProyecto() {
+    const t = (document.querySelector('#page-content')?.textContent || '').replace(/\s+/g, ' ');
+    const filas = [...document.querySelectorAll('#page-content table tr')].map((r) => [...r.cells].map((c) => c.textContent.replace(/\s+/g, ' ').trim()));
+    const conSalida = filas.find((c) => c.length > 4 && /km/.test(c.join(' ')) && c[3]);
+    const origen = conSalida?.[3];
+    const tipo = conSalida?.[conSalida.length - 1] || 'Defecto';
+    const cargas = num((t.match(/Cargas (\d+)/) || [])[1]);
+    const dueno = (t.match(/Aceptado: (\S+)/) || [])[1];
+    if (!origen) return;
+    nota(`📦 Proyecto desde <b>${origen}</b> · ${cargas || '?'} cargas de tipo <b>${tipo}</b>${dueno ? ` · aceptado por ${dueno}` : ''}` +
+      (tipo !== CFG.remolque ? `<br><span class="lth-mal">Tus remolques son ${CFG.remolque}: para cargas ${tipo} necesitas remolques ${tipo}</span>` : ''));
+    boton(`📍 Llevar ${cargas || ''} camión(es) a ${origen}`, () => {
+      store.set('planPendiente', { t: Date.now(), destino: origen, camiones: cargas || 0, tipo, motivo: `proyecto de ${origen}` });
+      location.href = 'index.php?a=trips';
+    });
   }
 
   function bloquesViajes() {
     const todas = listas.flatMap((l) => l.filas.map((x) => ({ ...x, lista: l }))).filter((x) => x.f && x.f.salida && x.f.destino && isFinite(x.f.neto));
     if (!todas.length) return;
-    if (pagina === 'trips' && CFG.ciudadSede) { panelVolverCasa(todas); if (store.get('planCasa', null)) { marcarTramoCasa(todas); return; } }
+    if (pagina === 'trips' && CFG.ciudadSede) {
+      panelVolverCasa(todas);
+      const plan = store.get('planCasa', null);
+      // Con plan, el tramo que toca manda; si aquí no hay tramo pendiente, sigue la selección normal
+      if (plan && filaDeTramo(todas, plan)) { marcarTramoCasa(todas); return; }
+      store.set('tramoMarcado', null);
+    }
     const b = balanceVivo ? balanceVivo() : null;
     const mejores = todas.map((x) => ({ ...x, cupo: b ? Math.max(0, cupoCiudad(b, x.f.salida)) : 0 }))
       .filter((x) => !b || x.cupo > 0)
@@ -2436,7 +2505,7 @@
   // Al llenarse la ciudad del viaje marcado, marcar el mejor viaje (€/min) de la ciudad con más hueco:
   // así se reparten los camiones por todas las ciudades solo con Espacio
   function autoElegirViaje() {
-    if (!CFG.elegirViajeSolo || !balanceVivo || store.get('planCasa', null)) return;
+    if (!CFG.elegirViajeSolo || !balanceVivo || store.get('tramoMarcado', null)) return;
     const b = balanceVivo();
     const salidaActual = (store.get('viajeElegido', null)?.firma || '').split('|')[0];
     if (salidaActual && cupoCiudad(b, salidaActual) > 0) return;
@@ -2479,6 +2548,7 @@
       pintar();
       if (W.jQuery) W.jQuery(W.document).on('ajaxComplete', (ev, xhr, ajustes) => {
         if (!/trip_accept/.test(ajustes?.url || '')) return;
+        contarTramoAceptado(xhr?.responseText);
         const salida = (store.get('viajeElegido', null)?.firma || '').split('|')[0];
         if (salida) { extra[salida] = (extra[salida] || 0) + 1; pintar(); }
       });
@@ -3122,6 +3192,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.74': 'Rutas a cualquier ciudad: en Viajes, «📍 Ruta a otra ciudad…» (ciudad, cuántos camiones, tipo y desde dónde); el tramo se marca hasta aceptar los camiones pedidos. En la página de un proyecto, «Llevar N camiones a <origen>» lo calcula directamente.',
     '0.73': 'Neumáticos: cola fija (ya no se salta camiones), búsqueda reutilizada 2 min, y si faltan juegos te lleva a comprar justo los que faltan y de ahí a cambiarlos. Almacén: recuadro «Bloqueadas» con el motivo (neumáticos, combustible, descanso u otro) y un botón para arreglar cada uno; al acabar la lista, el Espacio te lleva a arreglarlas.',
     '0.72': 'Neumáticos: «Buscar gastados» mira siempre de nuevo (con el premium un viaje gasta mucho y el dato guardado se quedaba viejo). En el Almacén, si una carga no sale por neumáticos, se apunta su camión y aparece un enlace para cambiárselos.',
     '0.71': 'Neumáticos: solo se revisan los camiones aparcados (los que circulan no se pueden cambiar). En Garaje, «Buscar gastados entre los aparcados» los lista (clic para ir) y la serie con Espacio pasa solo por esos.',
@@ -3822,6 +3893,7 @@
     if (pagina === 'garage_truck') mejorarFicha('truck');
     else if (pagina === 'garage_truck_wtires') mejorarCambioNeumaticos();
     else if (pagina === 'company_tires') mejorarNeumaticosAlmacen();
+    else if (pagina === 'concernprojects_open') mejorarProyecto();
     else if (pagina === 'garage_trailer') mejorarFicha('trailer');
     else if (pagina === 'trips' || pagina === 'trips_all' || pagina === 'concernfreights') {
       mejorarViajes();
