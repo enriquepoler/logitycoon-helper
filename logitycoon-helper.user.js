@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.76
+// @version      0.77
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -2369,12 +2369,56 @@
     (await viajesDesde(ciudad, pais)).forEach((v) => { const k = normCiudad(v.destino); d[k] = Math.min(d[k] ?? Infinity, v.km); });
     return d;
   }
+  // Remolques del garaje: tipo (por la imagen trailers/N.jpg, N = tipo de carga) y dónde están
+  async function tiposDeCarga() {
+    const g = store.get('tiposCarga', null);
+    if (g && Object.keys(g).length > 3) return g;
+    const doc = await cargarDoc('index.php?a=trips_all&t=7');
+    const m = {};
+    doc.querySelectorAll('img[src*="freighttypes/"]').forEach((i) => {
+      const n = (i.getAttribute('src').match(/freighttypes\/(\d+)/) || [])[1];
+      const nombre = i.parentElement?.textContent.trim();
+      if (n && nombre) m[n] = nombre;
+    });
+    store.set('tiposCarga', m);
+    return m;
+  }
+  async function remolquesFlota(forzar = false) {
+    const c = store.get('remolques.cache', null);
+    if (!forzar && c && Date.now() - c.t < 60 * 1000) return c.lista;
+    const tipos = await tiposDeCarga();
+    const lista = [];
+    for (let p = 1; p <= 30; p++) {
+      const doc = await cargarDoc(`index.php?a=garage&ptrailers=${p}`);
+      const nuevos = [...doc.querySelectorAll('[onclick*="garage_trailer"]')].map((a) => {
+        const t = (a.getAttribute('onclick').match(/t=(\d+)/) || [])[1];
+        let card = a;
+        for (let i = 0; i < 8 && card.parentElement && !card.querySelector('img[src*="trailers/"]'); i++) card = card.parentElement;
+        const txt = card.textContent.replace(/\s+/g, ' ');
+        const n = ((card.querySelector('img[src*="trailers/"]')?.getAttribute('src') || '').match(/trailers\/(\d+)/) || [])[1];
+        return { t, tipo: tipos[n] || `tipo ${n}`, loc: (txt.match(/% (.+?) €/) || [])[1]?.trim() || '', acc: (txt.match(/Acción: (\S+)/) || [])[1] || (/En camino/.test(txt) ? 'Conduciendo' : '?') };
+      }).filter((x) => x.t && !lista.some((y) => y.t === x.t));
+      if (!nuevos.length) break;
+      lista.push(...nuevos);
+    }
+    store.set('remolques.cache', { t: Date.now(), lista });
+    return lista;
+  }
+  // Remolques libres de un tipo por ciudad (aparcados y sin acción)
+  async function remolquesLibres(tipo) {
+    const o = {};
+    (await remolquesFlota()).filter((r) => r.tipo === tipo && r.loc && r.loc !== 'En camino' && r.acc === 'Nada').forEach((r) => { o[r.loc] = (o[r.loc] || 0) + 1; });
+    return o;
+  }
   // De qué ciudad sacar los camiones para llevarlos a «destino»: las más cercanas con camiones libres;
   // de las 3 mejores se calcula la ruta y se queda la de menos tramos (a igualdad, menos km)
   async function mejorOrigen(destino, tipo, necesarios, aviso) {
     const b = balancePorCiudad(await datosFlota());
-    const libres = Object.entries(b).map(([x, v]) => [x, v.aqui + v.llegan - v.aceptadas]).filter(([, n]) => n > 0);
-    if (!libres.length) return { error: 'No tienes camiones libres ahora mismo' };
+    // Hace falta camión Y remolque del tipo: en cada ciudad cuenta el menor de los dos
+    aviso(`buscando remolques ${tipo}…`);
+    const rem = await remolquesLibres(tipo);
+    const libres = Object.entries(b).map(([x, v]) => [x, Math.min(v.aqui + v.llegan - v.aceptadas, rem[x] || 0)]).filter(([, n]) => n > 0);
+    if (!libres.length) return { error: `No tienes camiones con remolque ${tipo} libres (remolques ${tipo}: ${Object.entries(rem).map(([c, n]) => `${c} ${n}`).join(', ') || 'ninguno aparcado'})` };
     aviso(`midiendo distancias desde ${destino}…`);
     const dist = await distanciasDesde(destino);
     const km = (x) => (normCiudad(x) === normCiudad(destino) ? 0 : dist[normCiudad(x)] ?? 5000);
@@ -2447,13 +2491,42 @@
       marcarTramoCasa(todas);
     };
     boton2(plan && !plan.destino ? 'Recalcular ruta a casa' : 'Calcular ruta a casa', '#0ea5e9', (b) => calcular(b, CFG.ciudadSede));
-    boton2('📍 Ruta a otra ciudad…', '#0ea5e9', (b) => {
-      const dest = (W.prompt('¿A qué ciudad quieres llevar camiones? (como sale en el juego, p. ej. Cork)', plan?.destino || '') || '').trim();
-      if (!dest) return;
-      const n = parseInt(W.prompt('¿Cuántos camiones? (0 = sin límite)', plan?.camiones || 0), 10) || 0;
-      const tipo = (W.prompt(`¿Tipo de viaje/remolque? (${tipoFlota} = el de tu flota; Defecto para los proyectos)`, tipoFlota) || tipoFlota).trim();
-      const desde = (W.prompt('¿Desde qué ciudad salen? (vacío = la más cercana con camiones libres)', '') || '').trim();
-      calcular(b, dest, { destino: dest, camiones: n, tipo, origen: desde || null, auto: !desde });
+    // Formulario: ciudad, cuántos camiones, tipo de remolque (con cuántos libres y dónde) y salida
+    boton2('📍 Ruta a otra ciudad…', '#0ea5e9', async (b) => {
+      b.textContent = '📍 Leyendo remolques…';
+      const rems = await remolquesFlota();
+      const porTipo = {};
+      rems.filter((r) => r.loc && r.loc !== 'En camino' && r.acc === 'Nada').forEach((r) => {
+        porTipo[r.tipo] = porTipo[r.tipo] || {};
+        porTipo[r.tipo][r.loc] = (porTipo[r.tipo][r.loc] || 0) + 1;
+      });
+      const tipos = Object.keys(porTipo).sort((x, y) => Object.values(porTipo[y]).reduce((a, n) => a + n, 0) - Object.values(porTipo[x]).reduce((a, n) => a + n, 0));
+      const opcionTipo = (t) => { const tot = Object.values(porTipo[t]).reduce((a, n) => a + n, 0); const sitios = Object.entries(porTipo[t]).sort((p, q) => q[1] - p[1]).slice(0, 3).map(([c, n]) => `${c} ${n}`).join(', '); return `<option value="${t}">${t} — ${tot} libre(s): ${sitios}</option>`; };
+      const form = document.createElement('div');
+      form.style.cssText = 'margin-top:6px;display:grid;gap:4px';
+      const inp = 'background:#1f2937;color:#fff;border:1px solid #4b5563;border-radius:4px;padding:3px';
+      form.innerHTML = `<label>Ciudad destino <input id="lth-r-dest" style="${inp};width:100%" value="${plan?.destino || ''}" placeholder="p. ej. Cork"></label>` +
+        `<label>Camiones <input id="lth-r-n" type="number" min="0" style="${inp};width:60px" value="${plan?.camiones || 1}"></label>` +
+        `<label>Remolque <select id="lth-r-tipo" style="${inp};width:100%">${tipos.map(opcionTipo).join('')}</select></label>` +
+        '<label>Salida <select id="lth-r-desde" style="' + inp + ';width:100%"></select></label>' +
+        '<button id="lth-r-ok" style="background:#22c55e;color:#fff;border:0;border-radius:5px;padding:4px 8px;cursor:pointer">Calcular ruta</button>';
+      b.replaceWith(form);
+      const selTipo = form.querySelector('#lth-r-tipo');
+      const selDesde = form.querySelector('#lth-r-desde');
+      const pintarDesde = () => {
+        const t = selTipo.value;
+        selDesde.innerHTML = '<option value="">Automático (la más cercana con remolques de ese tipo)</option>' +
+          Object.entries(porTipo[t] || {}).sort((p, q) => q[1] - p[1]).map(([c, n]) => `<option value="${c}">${c} (${n} remolque(s))</option>`).join('');
+      };
+      selTipo.onchange = pintarDesde;
+      pintarDesde();
+      form.querySelector('#lth-r-ok').onclick = (e) => {
+        const dest = form.querySelector('#lth-r-dest').value.trim();
+        if (!dest) return;
+        const desde = selDesde.value;
+        const ok = e.target;
+        calcular(ok, dest, { destino: dest, camiones: parseInt(form.querySelector('#lth-r-n').value, 10) || 0, tipo: selTipo.value, origen: desde || null, auto: !desde });
+      };
     });
     if (plan) boton2('Olvidar la ruta', '#6b7280', () => { store.set('planCasa', null); panelVolverCasa(todas); });
     // Pedido desde la página de un proyecto: calcularlo al entrar
@@ -2558,8 +2631,12 @@
     const cargas = num((t.match(/Cargas (\d+)/) || [])[1]);
     const dueno = (t.match(/Aceptado: (\S+)/) || [])[1];
     if (!origen) return;
-    nota(`📦 Proyecto desde <b>${origen}</b> · ${cargas || '?'} cargas de tipo <b>${tipo}</b>${dueno ? ` · aceptado por ${dueno}` : ''}` +
-      (tipo !== CFG.remolque ? `<br><span class="lth-mal">Tus remolques son ${CFG.remolque}: para cargas ${tipo} necesitas remolques ${tipo}</span>` : ''));
+    const caja = nota(`📦 Proyecto desde <b>${origen}</b> · ${cargas || '?'} cargas de tipo <b>${tipo}</b>${dueno ? ` · aceptado por ${dueno}` : ''}<br><span class="lth-dim">Buscando remolques ${tipo}…</span>`);
+    remolquesLibres(tipo).then((rem) => {
+      const tot = Object.values(rem).reduce((a, n) => a + n, 0);
+      caja.innerHTML = caja.innerHTML.replace(/<br><span class="lth-dim">Buscando[^<]*<\/span>/, '') +
+        (tot ? `<br>Remolques ${tipo} libres: <b>${tot}</b> (${Object.entries(rem).map(([c, n]) => `${c} ${n}`).join(', ')})` : `<br><span class="lth-mal">No tienes remolques ${tipo} libres: cómpralos (se entregan en la sede)</span>`);
+    }).catch(() => {});
     boton(`📍 Llevar ${cargas || ''} camión(es) a ${origen}`, () => {
       store.set('planPendiente', { t: Date.now(), destino: origen, camiones: cargas || 0, tipo, motivo: `proyecto de ${origen}` });
       location.href = 'index.php?a=trips';
@@ -3282,6 +3359,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.77': 'Rutas por tipo de remolque: se leen los remolques del garaje (tipo y ciudad) y la salida automática solo cuenta ciudades con camión y remolque de ese tipo libres. «Ruta a otra ciudad» es ahora un formulario con lista de tipos (cuántos libres y dónde) y de ciudades de salida. El proyecto dice cuántos remolques de su tipo tienes y dónde.',
     '0.76': 'Rutas a proyectos/ciudades: elige solo la ciudad de salida (la más cercana con camiones libres y, de las 3 mejores, la ruta con menos tramos). En la lista de proyectos, tu ciudad más cercana a cada uno.',
     '0.75': 'Proyectos: en la lista se destacan los de tu tipo de remolque (los demás se atenúan), con cuántos camiones tienes en su ciudad y un botón para llevar los que falten.',
     '0.74': 'Rutas a cualquier ciudad: en Viajes, «📍 Ruta a otra ciudad…» (ciudad, cuántos camiones, tipo y desde dónde); el tramo se marca hasta aceptar los camiones pedidos. En la página de un proyecto, «Llevar N camiones a <origen>» lo calcula directamente.',
