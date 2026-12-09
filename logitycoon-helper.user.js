@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.79
+// @version      0.80
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -3363,6 +3363,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.80': 'Contratar: si no falta gente en ninguna ciudad, se contrata en la sede.',
     '0.79': 'Contratar: la ciudad por defecto es donde faltan camioneros o mozos (más camiones que gente), y lo dice; la ciudad elegida a mano se recuerda solo 30 min.',
     '0.78': 'Panel: con mucha información ya no se sale de la pantalla; se desplaza por dentro con la rueda y la cabecera queda fija arriba.',
     '0.77': 'Rutas por tipo de remolque: se leen los remolques del garaje (tipo y ciudad) y la salida automática solo cuenta ciudades con camión y remolque de ese tipo libres. «Ruta a otra ciudad» es ahora un formulario con lista de tipos (cuántos libres y dónde) y de ciudades de salida. El proyecto dice cuántos remolques de su tipo tienes y dónde.',
@@ -3987,13 +3988,14 @@
       return r;
     };
     // Ciudad: la que elegiste a mano en la última media hora; si no, donde faltan (más camiones que camioneros
-    // o mozos); si no falta en ningún sitio, donde más camiones hay
+    // o mozos); si no falta en ningún sitio, la sede (la opción que el juego marca «(Sede)»)
     let faltaEn = null;
     const manual = () => { const m = store.get('contratar.ciudadManual', null); return m && Date.now() - m.t < 30 * 60 * 1000 ? m.ciudad : null; };
     const elegirCiudad = () => {
       const sel = selector();
-      const quiero = manual() || faltaEn?.ciudad || ciudadDeLaFlota();
-      const o = quiero && sel && [...sel.options].find((x) => x.text.replace(/\s*\(Sede\)/, '').trim() === quiero);
+      const quiero = manual() || faltaEn?.ciudad;
+      const o = sel && (quiero ? [...sel.options].find((x) => x.text.replace(/\s*\(Sede\)/, '').trim() === quiero)
+        : [...sel.options].find((x) => /\(Sede\)/.test(x.text)));
       if (o && sel.value !== o.value) { sel.value = o.value; sel.dispatchEvent(new Event('change', { bubbles: true })); }
       return sel ? sel.options[sel.selectedIndex]?.text : '';
     };
