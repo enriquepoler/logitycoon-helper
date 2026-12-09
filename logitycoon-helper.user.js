@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.74
+// @version      0.75
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -2458,6 +2458,50 @@
     if (caja) caja.querySelector('.lth-ok')?.insertAdjacentHTML('afterend', ` <b>${p.aceptados[k]}/${p.camiones}</b>`);
   }
 
+  // Lista de proyectos (Aceptado / Disponible / otras): destaca los de tu tipo de remolque y dice si tienes
+  // camiones en su ciudad de origen (o llegando); el resto se atenúa
+  async function mejorarProyectosLista() {
+    const tarjetas = [...document.querySelectorAll('#page-content .kt-widget__item')].filter((e) => /Cargas:/.test(e.textContent) && /Tipo:/.test(e.textContent)).map((item) => {
+      let raiz = item;
+      // La tarjeta entera (cabecera con la ciudad + cuerpo + botón «Información»)
+      while (raiz.parentElement && !(/Trate de entregar/.test(raiz.textContent) && /Informaci/.test(raiz.textContent))) raiz = raiz.parentElement;
+      const t = raiz.textContent.replace(/\s+/g, ' ').trim();
+      const ciudad = (t.match(/^(.+?)\s*(?:<\s*\d+\s*Horas)?\s*Trate de entregar/) || [])[1]?.replace(/^(Disponible|Aceptado)\s+/, '').trim();
+      const tipo = (t.match(/Tipo: (\S+)/) || [])[1];
+      const cargas = num((t.match(/Cargas: (\d+)/) || [])[1]);
+      const enlace = raiz.querySelector('a[href*="concernprojects_open"], [onclick*="concernprojects_open"]');
+      return { raiz, ciudad, tipo, cargas, enlace };
+    }).filter((x) => x.ciudad && x.tipo);
+    if (!tarjetas.length) return;
+    let b = {};
+    try { b = balancePorCiudad(await datosFlota()); } catch (e) { /* sin balance */ }
+    const mios = tarjetas.filter((x) => x.tipo === CFG.remolque);
+    tarjetas.forEach((x) => {
+      if (x.tipo !== CFG.remolque) { x.raiz.style.opacity = '0.45'; return; }
+      x.raiz.style.outline = '3px solid #22c55e';
+      const v = b[x.ciudad];
+      const hay = v ? v.aqui + v.llegan - v.aceptadas : 0;
+      const div = document.createElement('div');
+      div.style.cssText = 'margin-top:6px;font-weight:600';
+      div.innerHTML = hay > 0 ? `✅ Tienes ${hay} camión(es) libres o llegando a ${x.ciudad} (hacen falta ${x.cargas})`
+        : `📍 No tienes camiones en ${x.ciudad} `;
+      if (!(hay >= x.cargas)) {
+        const bt = document.createElement('button');
+        bt.textContent = `Llevar ${Math.max(1, (x.cargas || 0) - Math.max(0, hay))} a ${x.ciudad}`;
+        bt.style.cssText = 'margin-left:6px;background:#0ea5e9;color:#fff;border:0;border-radius:4px;padding:2px 8px;cursor:pointer';
+        bt.onclick = (e) => {
+          e.preventDefault(); e.stopPropagation();
+          store.set('planPendiente', { t: Date.now(), destino: x.ciudad, camiones: Math.max(1, (x.cargas || 0) - Math.max(0, hay)), tipo: x.tipo, motivo: `proyecto de ${x.ciudad}` });
+          location.href = 'index.php?a=trips';
+        };
+        div.appendChild(bt);
+      }
+      x.raiz.appendChild(div);
+    });
+    nota(`📦 Proyectos de tipo <b>${CFG.remolque}</b> (los tuyos): <b>${mios.length}</b> de ${tarjetas.length}` +
+      (mios.length ? `<br>${mios.map((x) => `${x.ciudad} · ${x.cargas} cargas`).join('<br>')}` : '') +
+      '<br><span class="lth-dim">Los de otros tipos salen atenuados: necesitarías otros remolques</span>');
+  }
   // Página de un proyecto de la corporación: «Llevar N camiones a <origen>» calcula la ruta en Viajes
   function mejorarProyecto() {
     const t = (document.querySelector('#page-content')?.textContent || '').replace(/\s+/g, ' ');
@@ -3192,6 +3236,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.75': 'Proyectos: en la lista se destacan los de tu tipo de remolque (los demás se atenúan), con cuántos camiones tienes en su ciudad y un botón para llevar los que falten.',
     '0.74': 'Rutas a cualquier ciudad: en Viajes, «📍 Ruta a otra ciudad…» (ciudad, cuántos camiones, tipo y desde dónde); el tramo se marca hasta aceptar los camiones pedidos. En la página de un proyecto, «Llevar N camiones a <origen>» lo calcula directamente.',
     '0.73': 'Neumáticos: cola fija (ya no se salta camiones), búsqueda reutilizada 2 min, y si faltan juegos te lleva a comprar justo los que faltan y de ahí a cambiarlos. Almacén: recuadro «Bloqueadas» con el motivo (neumáticos, combustible, descanso u otro) y un botón para arreglar cada uno; al acabar la lista, el Espacio te lleva a arreglarlas.',
     '0.72': 'Neumáticos: «Buscar gastados» mira siempre de nuevo (con el premium un viaje gasta mucho y el dato guardado se quedaba viejo). En el Almacén, si una carga no sale por neumáticos, se apunta su camión y aparece un enlace para cambiárselos.',
@@ -3894,6 +3939,7 @@
     else if (pagina === 'garage_truck_wtires') mejorarCambioNeumaticos();
     else if (pagina === 'company_tires') mejorarNeumaticosAlmacen();
     else if (pagina === 'concernprojects_open') mejorarProyecto();
+    else if (pagina === 'concernprojects') mejorarProyectosLista();
     else if (pagina === 'garage_trailer') mejorarFicha('trailer');
     else if (pagina === 'trips' || pagina === 'trips_all' || pagina === 'concernfreights') {
       mejorarViajes();
