@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.77
+// @version      0.78
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -188,7 +188,9 @@
     if (p) return p;
     p = document.createElement('div');
     p.id = 'lth-panel';
-    p.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:99999;display:flex;flex-direction:column;gap:6px;max-width:300px;' +
+    // Con mucha información el panel no pasa de la altura de la ventana: se desplaza por dentro (rueda del ratón)
+    p.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:99999;display:flex;flex-direction:column;gap:6px;max-width:320px;' +
+      'max-height:calc(100vh - 32px);overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;' +
       'background:#111827;color:#e5e7eb;padding:10px 12px;border-radius:10px;font:13px/1.45 system-ui,sans-serif;' +
       'box-shadow:0 6px 20px rgba(0,0,0,.35);border:1px solid #374151';
     // Estilos del panel: teclas en amarillo, verde = ganar/bien, rojo = falta/aviso, gris = detalle
@@ -201,10 +203,12 @@
       #lth-panel .lth-dim { color:#9ca3af; font-size:11.5px; }
       #lth-panel .lth-cifra { font-size:15px; font-weight:700; color:#4ade80; }
       #lth-panel button { font:12.5px system-ui,sans-serif; }
-      #lth-panel button.lth-sec { background:#374151 !important; }`;
+      #lth-panel button.lth-sec { background:#374151 !important; }
+      #lth-panel::-webkit-scrollbar { width:6px; } #lth-panel::-webkit-scrollbar-thumb { background:#4b5563; border-radius:3px; }`;
     document.head.appendChild(css);
     const cab = document.createElement('div');
-    cab.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px';
+    // La cabecera (título, Atajos, Ajustes) queda fija arriba al desplazar
+    cab.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;position:sticky;top:-10px;background:#111827;padding:4px 0;z-index:1';
     const t = document.createElement('b');
     t.textContent = 'LogiTycoon Helper';
     t.style.cursor = 'pointer';
@@ -3359,6 +3363,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.78': 'Panel: con mucha información ya no se sale de la pantalla; se desplaza por dentro con la rueda y la cabecera queda fija arriba.',
     '0.77': 'Rutas por tipo de remolque: se leen los remolques del garaje (tipo y ciudad) y la salida automática solo cuenta ciudades con camión y remolque de ese tipo libres. «Ruta a otra ciudad» es ahora un formulario con lista de tipos (cuántos libres y dónde) y de ciudades de salida. El proyecto dice cuántos remolques de su tipo tienes y dónde.',
     '0.76': 'Rutas a proyectos/ciudades: elige solo la ciudad de salida (la más cercana con camiones libres y, de las 3 mejores, la ruta con menos tramos). En la lista de proyectos, tu ciudad más cercana a cada uno.',
     '0.75': 'Proyectos: en la lista se destacan los de tu tipo de remolque (los demás se atenúan), con cuántos camiones tienes en su ciudad y un botón para llevar los que falten.',
