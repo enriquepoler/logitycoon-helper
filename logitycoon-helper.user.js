@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.78
+// @version      0.79
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -3363,6 +3363,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.79': 'Contratar: la ciudad por defecto es donde faltan camioneros o mozos (más camiones que gente), y lo dice; la ciudad elegida a mano se recuerda solo 30 min.',
     '0.78': 'Panel: con mucha información ya no se sale de la pantalla; se desplaza por dentro con la rueda y la cabecera queda fija arriba.',
     '0.77': 'Rutas por tipo de remolque: se leen los remolques del garaje (tipo y ciudad) y la salida automática solo cuenta ciudades con camión y remolque de ese tipo libres. «Ruta a otra ciudad» es ahora un formulario con lista de tipos (cuántos libres y dónde) y de ciudades de salida. El proyecto dice cuántos remolques de su tipo tienes y dónde.',
     '0.76': 'Rutas a proyectos/ciudades: elige solo la ciudad de salida (la más cercana con camiones libres y, de las 3 mejores, la ruta con menos tramos). En la lista de proyectos, tu ciudad más cercana a cada uno.',
@@ -3985,9 +3986,13 @@
       radios.forEach((x) => { filaDe(x).style.outline = x.checked ? '3px solid #3b82f6' : ''; filaDe(x).style.outlineOffset = '-3px'; });
       return r;
     };
+    // Ciudad: la que elegiste a mano en la última media hora; si no, donde faltan (más camiones que camioneros
+    // o mozos); si no falta en ningún sitio, donde más camiones hay
+    let faltaEn = null;
+    const manual = () => { const m = store.get('contratar.ciudadManual', null); return m && Date.now() - m.t < 30 * 60 * 1000 ? m.ciudad : null; };
     const elegirCiudad = () => {
       const sel = selector();
-      const quiero = store.get('contratar.ciudad', null) || ciudadDeLaFlota();
+      const quiero = manual() || faltaEn?.ciudad || ciudadDeLaFlota();
       const o = quiero && sel && [...sel.options].find((x) => x.text.replace(/\s*\(Sede\)/, '').trim() === quiero);
       if (o && sel.value !== o.value) { sel.value = o.value; sel.dispatchEvent(new Event('change', { bubbles: true })); }
       return sel ? sel.options[sel.selectedIndex]?.text : '';
@@ -3996,7 +4001,7 @@
     document.addEventListener('change', (e) => {
       if (!e.isTrusted) return;
       if (e.target.name === conf.radio && e.target.checked) { store.set('contratar.tipo' + tipo, e.target.value); elegirTipo(); }
-      if (e.target.name === conf.ciudad) store.set('contratar.ciudad', e.target.options[e.target.selectedIndex].text.replace(/\s*\(Sede\)/, '').trim());
+      if (e.target.name === conf.ciudad) store.set('contratar.ciudadManual', { t: Date.now(), ciudad: e.target.options[e.target.selectedIndex].text.replace(/\s*\(Sede\)/, '').trim() });
     }, true);
     const obj = store.get('contratar.objetivo', null);
     const objetivo = obj && obj.tipo === tipo && Date.now() - obj.t < 60 * 60 * 1000 ? obj : null;
@@ -4009,6 +4014,8 @@
       const precio = (fila.match(/€ ?([\d.]+)/) || [])[1];
       const falta = objetivo ? Math.max(0, objetivo.n - hechos) : null;
       info.innerHTML = `👷 Contratar <b>${conf.nombre}</b> · ${precio ? `${precio} € cada uno` : 'elige tipo'}` + (conf.ciudad ? ` · en <b>${ciudad || '?'}</b>` : '') +
+        (conf.ciudad && !manual() && faltaEn ? `<br><span class="lth-dim">${faltaEn.texto}</span>` : '') +
+        (conf.ciudad && manual() ? '<br><span class="lth-dim">ciudad elegida a mano (se olvida en 30 min)</span>' : '') +
         (objetivo ? `<br>Objetivo: ${objetivo.n} · contratados ${hechos}` + (falta ? ` · faltan <b>${falta}</b>` : ' <span class="lth-ok">✓</span>') : `<br><span class="lth-dim">contratados ahora: ${hechos}</span>`) +
         (falta === 0
           ? (tipo === 1 ? `<br><b>Espacio</b>: subir la licencia ${CFG.licenciaObjetivo} a los nuevos` : '<br><span class="lth-ok">Listo ✓</span>')
@@ -4037,6 +4044,18 @@
       formulario()?.querySelector('[type=submit], button')?.click();
     });
     pintar();
+    // Dónde falta gente de este puesto (camiones aparcados o llegando sin su camionero/mozo)
+    if (conf.ciudad) datosFlota().then((d) => {
+      const b = balancePorCiudad(d);
+      const faltas = Object.entries(b).map(([x, v]) => {
+        const tiene = conf.rol === 'Camionero' ? v.camioneros : v.mozos + v.llegan;
+        return [x, v.aqui + v.llegan - tiene];
+      }).filter(([, n]) => n > 0).sort((p, q) => q[1] - p[1]);
+      if (faltas.length) {
+        faltaEn = { ciudad: faltas[0][0], texto: `faltan en: ${faltas.map(([x, n]) => `${x} ${n}`).join(', ')}` };
+        pintar();
+      }
+    }).catch(() => {});
     setTimeout(pintar, 600); // por si el juego redibuja la tabla tras elegir la ciudad
   }
   // Empleados: quién se jubila pronto por puesto, con botón para contratar sus reemplazos
