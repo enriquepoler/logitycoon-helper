@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.81
+// @version      0.82
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -800,6 +800,26 @@
     return ts.length ? Math.max(0, Math.round((Math.max(...ts) - Date.now()) / 1000)) : 0;
   };
 
+  // Aviso grande arriba en el centro: qué acción extra se está haciendo y cómo ha ido (se va solo)
+  function cartel(texto, color = '#0ea5e9', ms = 2500) {
+    let c = document.getElementById('lth-cartel');
+    if (!c) {
+      c = document.createElement('div');
+      c.id = 'lth-cartel';
+      c.style.cssText = 'position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:100000;padding:10px 18px;border-radius:10px;' +
+        'font:600 16px system-ui,sans-serif;color:#fff;box-shadow:0 8px 24px rgba(0,0,0,.35);transition:opacity .3s;pointer-events:none;max-width:80vw;text-align:center';
+      document.body.appendChild(c);
+    }
+    c.innerHTML = texto;
+    c.style.background = color;
+    c.style.opacity = '1';
+    clearTimeout(c._t);
+    if (ms) c._t = setTimeout(() => { c.style.opacity = '0'; }, ms);
+  }
+  // Colores de las acciones extra (también en la línea del panel)
+  const COLOR_EXTRA = { comb: '#ea580c', neum: '#ca8a04', dormir: '#7c3aed', coger: '#0284c7', ok: '#16a34a', mal: '#dc2626' };
+  const pintarLinea = (el, color) => { el.style.background = color ? `${color}33` : ''; el.style.borderLeft = color ? `4px solid ${color}` : ''; el.style.paddingLeft = color ? '6px' : ''; };
+
   // ===== Viajes disponibles leídos por detrás (para cogerlos desde el Almacén) =====
   async function viajesDisponibles(forzar = false) {
     const c = store.get('viajesDisp', null);
@@ -961,9 +981,11 @@
         const a = porArreglar[0];
         const que = { neum: '🛞 montar neumáticos', comb: '⛽ repostar (corporación)', dormir: '😴 mandar a dormir al camionero' }[a.tipo];
         info.innerHTML = `<b>Espacio</b>: ${que} de <b>#${a.c.numero}</b> (${a.c.origen})` + (porArreglar.length > 1 ? ` · ${porArreglar.length} por arreglar` : '') + '<br><span class="lth-dim">S: dejarla bloqueada</span>';
+        pintarLinea(info, COLOR_EXTRA[a.tipo]);
         return { arreglo: a };
       }
 
+      pintarLinea(info, null);
       const libres = cargas.filter((c) => !saltadasAqui.has(c.n) && !(aplazadas[c.n] > ahora));
       let s = CFG.vueltaEscalonada ? elegirEscalonado(libres) : elegirSiguiente(libres, actual, faseRonda());
       if (CFG.vueltaEscalonada && !s) {
@@ -994,6 +1016,7 @@
           const v = tramo || deAqui.filter((x) => !x.tipo || x.tipo === CFG.remolque).sort((a, b) => b.porMin - a.porMin)[0];
           if (!v) { delete cupos[ciudad]; sig = elegir(); return; }
           sig = { coger: ciudad, viaje: v };
+          pintarLinea(info, COLOR_EXTRA.coger);
           info.innerHTML = `<b>Espacio</b>: coger viaje <b>${v.salida} → ${v.destino}</b> · ${fmt(v.km)} km · ${fmt(v.neto)} € · ${fmt(v.porMin)}/min${tramo ? ' 📍 tramo de la ruta' : ''}` +
             `<br><span class="lth-dim">Hueco en ${ciudad}: ${cupos[ciudad]} · S: no coger más aquí</span>`;
         }).catch(() => { delete cupos[ciudad]; sig = elegir(); });
@@ -1057,6 +1080,7 @@
     // Antes de asignar y cargar: camioneros cansados → Espacio los manda a dormir, de uno en uno
     let cansados = [];
     const pintarDormir = () => {
+      pintarLinea(info, COLOR_EXTRA.dormir);
       info.innerHTML = `😴 <b>${cansados.length}</b> camionero(s) por debajo del ${CFG.dormirBajoPct} % de descanso` +
         `<br><b>Espacio</b>: mandar a dormir a ${cansados[0].tipo || 'Camionero'} ${cansados[0].id} (${cansados[0].energia} %, ${cansados[0].loc})` +
         `<br><span class="lth-dim">Este duerme ~${segDormir(cansados[0].energia)} s y vuelve al 100 % · S: saltar el descanso</span>`;
@@ -1127,7 +1151,9 @@
           // Se reposta aquí mismo (combustible de la corporación) en esta pulsación; sale cuando acabe
           const cam = camionDeCarga(await cargarDoc(`index.php?a=freight&n=${c.n}`));
           if (cam.t) {
+            cartel(`⛽ No le llega el combustible a #${c.numero}: repostando…`, COLOR_EXTRA.comb, 0);
             const rr = await repostarCamion(cam.t);
+            cartel(rr.ok ? `⛽ #${c.numero} repostando ✓ · sale en cuanto acabe` : `✗ No pude repostar #${c.numero}: ${rr.txt || '?'}`, rr.ok ? COLOR_EXTRA.ok : COLOR_EXTRA.mal, rr.ok ? 2500 : 4000);
             if (rr.ok) return { ok: false, frenada: true, txt: `⛽ no llegaba (${fmt(comb.lleva)}/${fmt(comb.gasto)} L): repostando · sale en un momento` };
             return { ok: false, txt: `⛽ no llega y no pude repostar: ${rr.txt || '?'}`, sinCombustible: true };
           }
@@ -1172,9 +1198,11 @@
       if (cansados.length) {
         ocupado = true;
         const x = cansados.shift();
+        cartel(`😴 Mandando a dormir a Camionero ${x.id} (${x.energia} %)…`, COLOR_EXTRA.dormir, 0);
         try {
           const r = await dormirEmpleado(x.e, x.energia);
-          if (!r.ok) info.innerHTML = `<span class="lth-mal">No se pudo dormir a ${x.id}: ${r.txt || 'el juego lo ha frenado'}</span>`;
+          if (!r.ok) { info.innerHTML = `<span class="lth-mal">No se pudo dormir a ${x.id}: ${r.txt || 'el juego lo ha frenado'}</span>`; cartel(`✗ No se pudo dormir a ${x.id}: ${r.txt || 'frenado'}`, COLOR_EXTRA.mal, 4000); }
+          else cartel(`😴 Camionero ${x.id} durmiendo ✓ · ~${segDormir(x.energia)} s${cansados.length ? ` · quedan ${cansados.length}` : ''}`, COLOR_EXTRA.ok);
         } catch (e) { console.error('[LTH]', e); }
         ocupado = false;
         if (cansados.length) pintarDormir();
@@ -1186,6 +1214,8 @@
         const a = porArreglar.shift();
         ocupado = true;
         marcar(a.c, '…', '#e5e7eb');
+        const nombreA = { comb: '⛽ Repostando', neum: '🛞 Montando neumáticos', dormir: '😴 Mandando a dormir al camionero' }[a.tipo];
+        cartel(`${nombreA} · #${a.c.numero} (${a.c.origen})…`, COLOR_EXTRA[a.tipo], 0);
         try {
           let r;
           if (a.tipo === 'comb') r = await repostarCamion(a.t);
@@ -1197,9 +1227,11 @@
             bloq.combustible.delete(a.c.n); bloq.neumaticos.delete(a.t); bloq.descanso.delete(a.c.n); pintarBloqueos();
             // Vuelve a la cola cuando esté listo
             aplazadas[a.c.n] = Date.now() + (a.tipo === 'comb' ? 25 : a.tipo === 'neum' ? 1 : segDormir(a.energia) + 2) * 1000;
+            cartel(`${nombreA} · #${a.c.numero} ✓${a.tipo === 'dormir' ? ` (despierta en ~${segDormir(a.energia)} s)` : a.tipo === 'comb' ? ' (sale en cuanto acabe)' : ''}`, COLOR_EXTRA.ok);
           } else if (r.sinStock) {
             marcar(a.c, `🛞 ${r.txt}: botón «Cambiarlos» abajo para comprar`, '#fed7aa');
-          } else marcar(a.c, `✗ ${r.txt || 'no se pudo'}`, '#fee2e2');
+            cartel(`🛞 ${r.txt}`, COLOR_EXTRA.mal, 4000);
+          } else { marcar(a.c, `✗ ${r.txt || 'no se pudo'}`, '#fee2e2'); cartel(`✗ ${nombreA}: ${r.txt || 'no se pudo'}`, COLOR_EXTRA.mal, 4000); }
         } catch (e) { console.error('[LTH]', e); }
         ocupado = false;
         sig = elegir();
@@ -1209,6 +1241,7 @@
         if (!sig.viaje) return; // aún buscando
         const { coger: ciudad, viaje: v } = sig;
         ocupado = true;
+        cartel(`🚚 Cogiendo viaje ${v.salida} → ${v.destino}…`, COLOR_EXTRA.coger, 0);
         try {
           const r = await aceptarViaje(v.id);
           if (r.ok) {
@@ -1217,10 +1250,11 @@
             if (cupos[ciudad] <= 0) delete cupos[ciudad];
             store.set('faseRonda', 'Aceptado');
             info.innerHTML = `✅ Aceptado ${v.salida} → ${v.destino} (${aceptadosAqui} en esta tanda)`;
+            cartel(`🚚 Viaje cogido: ${v.salida} → ${v.destino} ✓ · ${aceptadosAqui} en esta tanda`, COLOR_EXTRA.ok);
             // El tramo de una ruta con camiones contados
             const p = store.get('planCasa', null);
             if (p?.camiones && p.tramos.some((t) => tramoClave(t) === tramoClave(v))) { const k = tramoClave(v); p.aceptados = { ...(p.aceptados || {}), [k]: (p.aceptados?.[k] || 0) + 1 }; store.set('planCasa', p); }
-          } else { info.innerHTML = `<span class="lth-mal">No se pudo coger: ${r.txt || '?'}</span>`; delete cupos[ciudad]; }
+          } else { info.innerHTML = `<span class="lth-mal">No se pudo coger: ${r.txt || '?'}</span>`; cartel(`✗ No se pudo coger el viaje: ${r.txt || '?'}`, COLOR_EXTRA.mal, 4000); delete cupos[ciudad]; }
         } catch (e) { console.error('[LTH]', e); delete cupos[ciudad]; }
         ocupado = false;
         // Sin más hueco: se recarga para ver las nuevas aceptadas en la lista
@@ -3547,6 +3581,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.82': 'Acciones extra visibles: un cartel grande arriba dice qué se está haciendo (repostar, neumáticos, dormir, coger viaje) y cómo ha ido; la línea del panel se colorea según la acción.',
     '0.81': 'Almacén: coge viajes para las ciudades con camiones libres sin ir a Viajes (respeta las rutas planificadas); arregla los bloqueos en la misma fila con un Espacio (repostar, montar neumáticos, dormir al camionero); y al terminar una carga manda a dormir a los cansados de esa ciudad.',
     '0.80': 'Contratar: si no falta gente en ninguna ciudad, se contrata en la sede.',
     '0.79': 'Contratar: la ciudad por defecto es donde faltan camioneros o mozos (más camiones que gente), y lo dice; la ciudad elegida a mano se recuerda solo 30 min.',
