@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.80
+// @version      0.81
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -71,7 +71,8 @@
     ciudadSede: 'Valencia',       // ciudad de la sede (los camiones nuevos se entregan allí)
     dormirBajoPct: 70,            // antes de asignar y cargar, mandar a dormir a los camioneros parados por debajo de este %
     modoLista: true,              // hacer la vuelta desde el Almacén, sin abrir cada carga
-    vueltaEscalonada: true,       // en la lista: cada carga avanza en cuanto puede (conducir nada más cargar), sin ir por bloques
+    vueltaEscalonada: true,
+    viajesDesdeAlmacen: true,     // en la lista del Almacén, coger el mejor viaje para las ciudades con camiones libres       // en la lista: cada carga avanza en cuanto puede (conducir nada más cargar), sin ir por bloques
     elegirViajeSolo: true,        // en Viajes: al llenarse una ciudad, marcar solo el mejor viaje de la siguiente con hueco
     repostarAntesDeDescargar: true, // al ir a empezar a descargar, si hay camiones por repostar, ir antes a la Estación de servicio
     transporteCombustible: 'inmediata', // refinería → estación: 'defecto' (3 h), 'rapida' (45 min) o 'inmediata'
@@ -101,6 +102,7 @@
     ['paisesCombustible', 'Países a vigilar del combustible de la corporación (separados por comas; «auto» = donde están tus camiones)', 'text'],
     ['ciudadSede', 'Ciudad de la sede (para la ruta de vuelta a casa)', 'text'],
     ['dormirBajoPct', 'Antes de cargar, mandar a dormir a los camioneros por debajo de (%; 0 = no)', 'number'],
+    ['viajesDesdeAlmacen', 'Almacén: coger el mejor viaje para las ciudades con camiones libres sin ir a Viajes', 'check'],
     ['vueltaEscalonada', 'Almacén escalonado: cada carga avanza en cuanto puede (conducir nada más cargar), sin ir por bloques', 'check'],
     ['elegirViajeSolo', 'Viajes: al llenarse una ciudad, marcar solo el mejor viaje de la siguiente ciudad con hueco', 'check'],
     ['modoLista', 'Vuelta desde el Almacén: el Espacio hace la acción de la siguiente carga sin abrirla', 'check'],
@@ -798,6 +800,76 @@
     return ts.length ? Math.max(0, Math.round((Math.max(...ts) - Date.now()) / 1000)) : 0;
   };
 
+  // ===== Viajes disponibles leídos por detrás (para cogerlos desde el Almacén) =====
+  async function viajesDisponibles(forzar = false) {
+    const c = store.get('viajesDisp', null);
+    if (!forzar && c && Date.now() - c.t < 60 * 1000) return c.lista;
+    const doc = await cargarDoc('index.php?a=trips');
+    const lista = [];
+    doc.querySelectorAll('table').forEach((tb) => {
+      const cab = [...(tb.rows[0]?.cells || [])].map((x) => x.textContent.trim());
+      const iG = cab.findIndex((h) => /Ganancias/i.test(h)), iD = cab.findIndex((h) => /Distancia/i.test(h));
+      const iS = cab.findIndex((h) => /Salida/i.test(h)), iDe = cab.findIndex((h) => /Destino/i.test(h)), iT = cab.findIndex((h) => /Tipo/i.test(h));
+      if (iG < 0 || iD < 0 || iS < 0) return;
+      [...tb.rows].slice(1).forEach((r) => {
+        const id = r.querySelector('input[name="freight[]"]')?.value;
+        const pago = num(r.cells[iG]?.textContent), km = num(r.cells[iD]?.textContent);
+        if (!id || !isFinite(pago) || !isFinite(km) || lista.some((x) => x.id === id)) return;
+        const neto = netoViaje(pago, km);
+        const minutos = CFG.minutosFijos * CFG.factorAcciones + km * CFG.minutosPorKm * CFG.factorConduccion;
+        lista.push({ id, salida: r.cells[iS].textContent.trim(), destino: r.cells[iDe]?.textContent.trim(), tipo: r.cells[iT]?.textContent.trim(), km, pago, neto, porMin: neto / minutosCiclo(km, minutos) });
+      });
+    });
+    store.set('viajesDisp', { t: Date.now(), lista });
+    return lista;
+  }
+  async function aceptarViaje(id) {
+    const turno = colaLecturas.then(async () => {
+      const falta = RITMO_MS - (Date.now() - store.get('ultimaLectura', 0));
+      if (falta > 0) await new Promise((ok) => setTimeout(ok, falta));
+      store.set('ultimaLectura', Date.now());
+      const r = await fetch('ajax/trip_accept.php', { method: 'POST', credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest', 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }, body: new URLSearchParams([['freight[]', id]]).toString() });
+      return r.text();
+    });
+    colaLecturas = turno.catch(() => {});
+    const txt = await turno;
+    const j = jsonRespuesta(txt);
+    return { ok: !!j && /FREIGHT_ACCEPTED/.test(j.error), txt: j?.fullerror || textoRespuesta(txt) };
+  }
+  // Camión y camionero de una carga (de su página): para arreglar bloqueos sin cambiar de pantalla
+  function camionDeCarga(doc) {
+    const html = doc.documentElement.innerHTML;
+    const t = (html.match(/garage_truck&(?:amp;)?t=(\d+)/) || [])[1] || null;
+    let e = null, energia = NaN;
+    doc.querySelectorAll('[onclick*="employees_select"], a[href*="employees_select"]').forEach((a) => {
+      if (e) return;
+      let c = a;
+      for (let i = 0; i < 4 && c.parentElement; i++) c = c.parentElement;
+      const txt = c.textContent.replace(/\s+/g, ' ');
+      if (/Camionero [\d.]+/.test(txt) || /Nombre Camionero/.test(txt)) {
+        e = ((a.getAttribute('onclick') || a.getAttribute('href') || '').match(/e=(\d+)/) || [])[1];
+        energia = num((txt.match(/Despierto (\d+) ?%/) || [])[1]);
+      }
+    });
+    return { t, e, energia };
+  }
+  async function repostarCamion(t) {
+    const html = await llamarJuego('fuelstation_refuelc', { x: t, p: 1, returnfr: 0 });
+    apuntarRespuesta('fuelstation_refuelc', html);
+    return { ok: !respuestaMala(html), txt: textoRespuesta(html) };
+  }
+  async function neumaticosCamion(t) {
+    const tipo = tipoTxt(tipoNeumaticoQueToca());
+    const lista = leerNeumaticosCamion(await cargarDoc(`index.php?a=garage_truck_wtires&t=${t}`));
+    const mejor = lista.filter((x) => !x.actual && x.id && x.tipo === tipo).sort((a, b) => b.pct - a.pct)[0];
+    if (!mejor) return { ok: false, sinStock: true, txt: `no quedan juegos de ${tipo.toLowerCase()} en el almacén` };
+    const html = await llamarJuego('garage_tireswitch', { truckid: t, tireid: mejor.id });
+    apuntarRespuesta('garage_tireswitch', html);
+    const ok = !respuestaMala(html);
+    if (ok) store.set('neumaticosT', { ...neumaticosT(), [t]: { tipo: mejor.tipo, pct: mejor.pct, t: Date.now() } });
+    return { ok, txt: ok ? `${mejor.tipo.toLowerCase()} al ${mejor.pct} % montado` : textoRespuesta(html) };
+  }
+
   function vueltaDesdeLista(cargas) {
     const saltadasAqui = new Set();
     const aplazadas = {}; // carga → hora hasta la que no se vuelve a intentar (frenadas, camioneros durmiendo)
@@ -829,6 +901,18 @@
       cajaBloq.querySelectorAll('[data-arreglar]').forEach((x) => { x.onclick = () => arreglar(x.dataset.arreglar); });
     }
     let ocupado = false, actual = null, espera = null;
+    // Arreglos pendientes (un Espacio cada uno): repostar, neumáticos, dormir al camionero de una carga bloqueada
+    const porArreglar = [];
+    // Hueco por ciudad para coger viajes desde aquí
+    let cupos = {};
+    const leerCupos = async () => {
+      if (!CFG.viajesDesdeAlmacen) return;
+      try {
+        const b = balancePorCiudad(await datosFlota());
+        cupos = Object.fromEntries(Object.keys(b).map((x) => [x, cupoCiudad(b, x)]).filter(([, n]) => n > 0));
+      } catch (e) { cupos = {}; }
+    };
+    let aceptadosAqui = 0;
     const marcar = (c, txt, color) => {
       c.fila.style.background = color;
       let b = c.fila.querySelector('.lth-lista');
@@ -862,11 +946,24 @@
     };
     const ORDEN_ESC = ['Cargado', 'Descargado', 'Llegado', 'Aceptado']; // primero lo que pone dinero en marcha y libera camiones
     const elegirEscalonado = (lista) => {
-      for (const f of ORDEN_ESC) { const c = lista.find((x) => x.estado === f); if (c) return c; }
+      for (const f of ORDEN_ESC) {
+        // Antes de asignar: si hay ciudades con camiones libres, coger viaje para ellas
+        if (f === 'Aceptado' && CFG.viajesDesdeAlmacen && Object.keys(cupos).length) return { coger: Object.entries(cupos).sort((p, q) => q[1] - p[1])[0][0] };
+        const c = lista.find((x) => x.estado === f); if (c) return c;
+      }
+      if (CFG.viajesDesdeAlmacen && Object.keys(cupos).length) return { coger: Object.entries(cupos).sort((p, q) => q[1] - p[1])[0][0] };
       return null;
     };
     const elegir = () => {
       const ahora = Date.now();
+      // Lo primero, los arreglos de cargas bloqueadas (repostar, neumáticos, dormir)
+      if (porArreglar.length) {
+        const a = porArreglar[0];
+        const que = { neum: '🛞 montar neumáticos', comb: '⛽ repostar (corporación)', dormir: '😴 mandar a dormir al camionero' }[a.tipo];
+        info.innerHTML = `<b>Espacio</b>: ${que} de <b>#${a.c.numero}</b> (${a.c.origen})` + (porArreglar.length > 1 ? ` · ${porArreglar.length} por arreglar` : '') + '<br><span class="lth-dim">S: dejarla bloqueada</span>';
+        return { arreglo: a };
+      }
+
       const libres = cargas.filter((c) => !saltadasAqui.has(c.n) && !(aplazadas[c.n] > ahora));
       let s = CFG.vueltaEscalonada ? elegirEscalonado(libres) : elegirSiguiente(libres, actual, faseRonda());
       if (CFG.vueltaEscalonada && !s) {
@@ -885,6 +982,23 @@
       }
       cargas.forEach((c) => { c.fila.style.outline = ''; });
       clearTimeout(espera);
+      if (s && s.coger) {
+        const ciudad = s.coger;
+        info.innerHTML = `🚚 <b>${ciudad}</b>: hueco para ${cupos[ciudad]} · buscando el mejor viaje…`;
+        viajesDisponibles().then((vs) => {
+          const plan = store.get('planCasa', null);
+          const deAqui = vs.filter((v) => normCiudad(v.salida) === normCiudad(ciudad));
+          // Un tramo de la ruta planificada (con su tipo de remolque) manda; si no, el mejor de tu tipo de remolque
+          const pendiente = (t) => !plan.camiones || (plan.aceptados?.[tramoClave(t)] || 0) < plan.camiones;
+          const tramo = plan && deAqui.find((v) => (!plan.tipo || v.tipo === plan.tipo) && plan.tramos.some((t) => tramoClave(t) === tramoClave(v) && pendiente(t)));
+          const v = tramo || deAqui.filter((x) => !x.tipo || x.tipo === CFG.remolque).sort((a, b) => b.porMin - a.porMin)[0];
+          if (!v) { delete cupos[ciudad]; sig = elegir(); return; }
+          sig = { coger: ciudad, viaje: v };
+          info.innerHTML = `<b>Espacio</b>: coger viaje <b>${v.salida} → ${v.destino}</b> · ${fmt(v.km)} km · ${fmt(v.neto)} € · ${fmt(v.porMin)}/min${tramo ? ' 📍 tramo de la ruta' : ''}` +
+            `<br><span class="lth-dim">Hueco en ${ciudad}: ${cupos[ciudad]} · S: no coger más aquí</span>`;
+        }).catch(() => { delete cupos[ciudad]; sig = elegir(); });
+        return { coger: ciudad };
+      }
       if (!s && CFG.vueltaEscalonada) {
         // Nada pendiente: la lista se pone al día sola (recarga como mucho una vez por minuto) y luego
         // se vuelve a mirar el Almacén cada 30 s; en cuanto haya algo que hacer, se recarga para verlo
@@ -939,6 +1053,7 @@
       return { c };
     };
     let sig = elegir();
+    leerCupos().then(() => { if (!ocupado && (!sig || sig.esperando || sig.reintentar)) sig = elegir(); });
     // Antes de asignar y cargar: camioneros cansados → Espacio los manda a dormir, de uno en uno
     let cansados = [];
     const pintarDormir = () => {
@@ -1009,6 +1124,13 @@
           apuntarCombustible(c.n, comb);
         }
         if (comb && comb.lleva < comb.gasto) {
+          // Se reposta aquí mismo (combustible de la corporación) en esta pulsación; sale cuando acabe
+          const cam = camionDeCarga(await cargarDoc(`index.php?a=freight&n=${c.n}`));
+          if (cam.t) {
+            const rr = await repostarCamion(cam.t);
+            if (rr.ok) return { ok: false, frenada: true, txt: `⛽ no llegaba (${fmt(comb.lleva)}/${fmt(comb.gasto)} L): repostando · sale en un momento` };
+            return { ok: false, txt: `⛽ no llega y no pude repostar: ${rr.txt || '?'}`, sinCombustible: true };
+          }
           return { ok: false, txt: `⛽ no llega: lleva ${fmt(comb.lleva)} L y el viaje gasta ${fmt(comb.gasto)} L · reposta y recarga`, sinCombustible: true };
         }
       }
@@ -1029,12 +1151,17 @@
             const gastados = [...scan.gastados.filter((g) => g.t !== tid), { t: tid, nombre, loc: c.origen, tipo: '?', pct }];
             store.set('neumScan', { ...scan, t: Date.now(), gastados });
             bloq.neumaticos.set(tid, { nombre, loc: c.origen, tipo: '?', pct });
+            porArreglar.push({ tipo: 'neum', c, t: tid });
           }
         } catch (e) { console.error('[LTH]', e); }
         return { ok: false, txt: `🛞 ${textoRespuesta(html)}`, neum: true };
       }
       // Camionero durmiendo o sin descanso: la carga sigue en la cola (vuelve cuando despierte)
       if (respuestaMala(html) && /dorm|descans|cansad|sueño|energ/i.test(textoRespuesta(html))) {
+        try {
+          const cam = camionDeCarga(await cargarDoc(`index.php?a=freight&n=${c.n}`));
+          if (cam.e && !dormidos()[cam.e]) porArreglar.push({ tipo: 'dormir', c, e: cam.e, energia: cam.energia });
+        } catch (e) { /* sin camionero */ }
         return { ok: false, frenada: true, descanso: true, txt: `${textoRespuesta(html)}${despiertanEn() ? ` · despiertan en ~${despiertanEn()} s` : ' · Z: mandar a dormir a los cansados'}` };
       }
       if (respuestaMala(html)) return textoRespuesta(html) ? { ok: false, txt: (c.asignada && fase === 'Aceptado' ? 'asignada, pero al cargar: ' : '') + textoRespuesta(html) } : { ok: false, frenada: true, txt: 'frenada por el juego (demasiadas seguidas): vuelve al final de la pasada' };
@@ -1055,6 +1182,52 @@
         return;
       }
       if (repostarUrl) { store.set('repostarParaDescargar', Date.now()); location.href = repostarUrl; return; }
+      if (sig?.arreglo) {
+        const a = porArreglar.shift();
+        ocupado = true;
+        marcar(a.c, '…', '#e5e7eb');
+        try {
+          let r;
+          if (a.tipo === 'comb') r = await repostarCamion(a.t);
+          else if (a.tipo === 'neum') r = await neumaticosCamion(a.t);
+          else r = await dormirEmpleado(a.e, a.energia);
+          if (r.ok) {
+            marcar(a.c, a.tipo === 'comb' ? '⛽ repostando ✓' : a.tipo === 'neum' ? `🛞 ${r.txt} ✓` : `😴 durmiendo ✓ (~${segDormir(a.energia)} s)`, '#dcfce7');
+            saltadasAqui.delete(a.c.n);
+            bloq.combustible.delete(a.c.n); bloq.neumaticos.delete(a.t); bloq.descanso.delete(a.c.n); pintarBloqueos();
+            // Vuelve a la cola cuando esté listo
+            aplazadas[a.c.n] = Date.now() + (a.tipo === 'comb' ? 25 : a.tipo === 'neum' ? 1 : segDormir(a.energia) + 2) * 1000;
+          } else if (r.sinStock) {
+            marcar(a.c, `🛞 ${r.txt}: botón «Cambiarlos» abajo para comprar`, '#fed7aa');
+          } else marcar(a.c, `✗ ${r.txt || 'no se pudo'}`, '#fee2e2');
+        } catch (e) { console.error('[LTH]', e); }
+        ocupado = false;
+        sig = elegir();
+        return;
+      }
+      if (sig?.coger) {
+        if (!sig.viaje) return; // aún buscando
+        const { coger: ciudad, viaje: v } = sig;
+        ocupado = true;
+        try {
+          const r = await aceptarViaje(v.id);
+          if (r.ok) {
+            aceptadosAqui++;
+            cupos[ciudad] = (cupos[ciudad] || 1) - 1;
+            if (cupos[ciudad] <= 0) delete cupos[ciudad];
+            store.set('faseRonda', 'Aceptado');
+            info.innerHTML = `✅ Aceptado ${v.salida} → ${v.destino} (${aceptadosAqui} en esta tanda)`;
+            // El tramo de una ruta con camiones contados
+            const p = store.get('planCasa', null);
+            if (p?.camiones && p.tramos.some((t) => tramoClave(t) === tramoClave(v))) { const k = tramoClave(v); p.aceptados = { ...(p.aceptados || {}), [k]: (p.aceptados?.[k] || 0) + 1 }; store.set('planCasa', p); }
+          } else { info.innerHTML = `<span class="lth-mal">No se pudo coger: ${r.txt || '?'}</span>`; delete cupos[ciudad]; }
+        } catch (e) { console.error('[LTH]', e); delete cupos[ciudad]; }
+        ocupado = false;
+        // Sin más hueco: se recarga para ver las nuevas aceptadas en la lista
+        if (!Object.keys(cupos).length && aceptadosAqui) { setTimeout(() => location.reload(), 800); return; }
+        sig = elegir();
+        return;
+      }
       if (sig?.reintentar) { Object.keys(aplazadas).forEach((k) => delete aplazadas[k]); sig = elegir(); return; }
       if (!sig && hayBloqueos()) { arreglar(); return; } // nada más que hacer: a arreglar lo que bloquea
       if (sig?.esperando && CFG.vueltaEscalonada) { ocupado = true; await refrescar(); ocupado = false; sig = elegir(); return; }
@@ -1072,6 +1245,15 @@
           if (r.nuevo) c.estado = r.nuevo;
           if (c.estado === 'Cargando' || c.estado === 'Descargando') c.listoEn = Date.now() + segAccion() * 1000;
           if (c.estado === 'Conduciendo') c.listoEn = Date.now() + segConducir(c) * 1000;
+          if (fase === 'Descargado') {
+            // Camión libre: hueco para coger viaje y, si su camionero está cansado, a dormir ya (antes de que bloquee)
+            store.set('flota.cache', null);
+            leerCupos();
+            if (CFG.dormirBajoPct) camionerosCansados(true).then((l) => {
+              const aqui = l.filter((x) => normCiudad(x.loc) === normCiudad(c.destino) && !cansados.some((y) => y.e === x.e));
+              if (aqui.length) { cansados.push(...aqui); if (!ocupado) pintarDormir(); }
+            }).catch(() => {});
+          }
           marcar(c, r.txt, '#dcfce7');
           guardarRonda(cargas);
           if (c.estado !== 'Aceptado') actual = c.n; // tras asignar, la misma carga sigue (falta cargarla)
@@ -1114,6 +1296,8 @@
       if (e.code === 'Space') espacio();
       else if (k === 'o' && sig?.c) location.href = `index.php?a=freight&n=${sig.c.n}`;
       else if (k === 'r') location.reload();
+      else if (k === 's' && sig?.arreglo) { porArreglar.shift(); sig = elegir(); }
+      else if (k === 's' && sig?.coger) { delete cupos[sig.coger]; sig = elegir(); }
       else if (k === 's' && cansados.length) { cansados = []; sig = elegir(); }
       else if (k === 'z') buscarCansados();
       else if (k === 's' && repostarUrl) { repostarUrl = null; sig = elegir(); }
@@ -3363,6 +3547,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.81': 'Almacén: coge viajes para las ciudades con camiones libres sin ir a Viajes (respeta las rutas planificadas); arregla los bloqueos en la misma fila con un Espacio (repostar, montar neumáticos, dormir al camionero); y al terminar una carga manda a dormir a los cansados de esa ciudad.',
     '0.80': 'Contratar: si no falta gente en ninguna ciudad, se contrata en la sede.',
     '0.79': 'Contratar: la ciudad por defecto es donde faltan camioneros o mozos (más camiones que gente), y lo dice; la ciudad elegida a mano se recuerda solo 30 min.',
     '0.78': 'Panel: con mucha información ya no se sale de la pantalla; se desplaza por dentro con la rueda y la cabecera queda fija arriba.',
