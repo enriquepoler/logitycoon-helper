@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.84
+// @version      0.85
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -895,7 +895,8 @@
     // El juego contesta con errortype «Info» también cuando la compra sale bien (con el nuevo número en
     // «newamount»): solo es fallo si es Error/Warning o el texto habla de dinero o de no poder
     const texto = j?.completeerror || j?.error || textoRespuesta(txt);
-    const mal = !j || /^(Error|Warning|Danger)$/i.test(j.errortype || '') || (!('newamount' in j) && /no (tienes|puedes|hay)|insuficiente|dinero/i.test(texto || ''));
+    // «Objeto comprado» = bien, venga con el tipo de aviso que venga
+    const mal = !/comprad/i.test(texto || '') && (!j || /^(Error|Warning|Danger)$/i.test(j.errortype || '') || (!('newamount' in j) && /no (tienes|puedes|hay)|insuficiente|dinero/i.test(texto || '')));
     return { ok: !mal, txt: texto };
   }
   async function neumaticosCamion(t) {
@@ -3614,6 +3615,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.85': 'Neumáticos desde el Almacén: «Objeto comprado» cuenta siempre como compra hecha; compra y monta en la misma pulsación.',
     '0.84': 'Neumáticos desde el Almacén: la compra se daba por fallida aunque salía bien (el juego contesta «Info»); ahora compra y monta en la misma pulsación.',
     '0.83': 'Neumáticos desde el Almacén: si no hay juegos de reserva, el mismo Espacio compra uno (2.000 €) y lo monta.',
     '0.82': 'Acciones extra visibles: un cartel grande arriba dice qué se está haciendo (repostar, neumáticos, dormir, coger viaje) y cómo ha ido; la línea del panel se colorea según la acción.',
