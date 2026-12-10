@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.82
+// @version      0.83
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -878,16 +878,42 @@
     apuntarRespuesta('fuelstation_refuelc', html);
     return { ok: !respuestaMala(html), txt: textoRespuesta(html) };
   }
+  // Comprar un juego en la Tienda general (como su botón «Comprar»: objeto 7 = invierno, 8 = verano)
+  async function comprarNeumatico(tipo) {
+    const turno = colaLecturas.then(async () => {
+      const falta = RITMO_MS - (Date.now() - store.get('ultimaLectura', 0));
+      if (falta > 0) await new Promise((ok) => setTimeout(ok, falta));
+      store.set('ultimaLectura', Date.now());
+      const q = new URLSearchParams({ object: tipo === 'Invierno' ? 7 : 8, action: 'buy', moneychange: '0' });
+      return fetch(`ajax/shop_buy.php?${q}`, { credentials: 'same-origin', cache: 'no-store', headers: { 'X-Requested-With': 'XMLHttpRequest' } }).then((r) => r.text());
+    });
+    colaLecturas = turno.catch(() => {});
+    const txt = await turno;
+    apuntarRespuesta('shop_buy', txt);
+    let j = null;
+    try { j = JSON.parse(txt); } catch (e) { /* no JSON */ }
+    const mal = !j || /^(Info|Error|Warning|Danger)$/i.test(j.errortype || '');
+    return { ok: !mal, txt: j?.completeerror || j?.error || textoRespuesta(txt) };
+  }
   async function neumaticosCamion(t) {
     const tipo = tipoTxt(tipoNeumaticoQueToca());
-    const lista = leerNeumaticosCamion(await cargarDoc(`index.php?a=garage_truck_wtires&t=${t}`));
-    const mejor = lista.filter((x) => !x.actual && x.id && x.tipo === tipo).sort((a, b) => b.pct - a.pct)[0];
-    if (!mejor) return { ok: false, sinStock: true, txt: `no quedan juegos de ${tipo.toLowerCase()} en el almacén` };
+    let lista = leerNeumaticosCamion(await cargarDoc(`index.php?a=garage_truck_wtires&t=${t}`));
+    let mejor = lista.filter((x) => !x.actual && x.id && x.tipo === tipo).sort((a, b) => b.pct - a.pct)[0];
+    let comprado = false;
+    if (!mejor) {
+      // Sin reserva: se compra un juego (2.000 €) y se monta en la misma pulsación
+      const c = await comprarNeumatico(tipo);
+      if (!c.ok) return { ok: false, sinStock: true, txt: `no hay juegos de ${tipo.toLowerCase()} y no pude comprar: ${c.txt || '?'}` };
+      comprado = true;
+      lista = leerNeumaticosCamion(await cargarDoc(`index.php?a=garage_truck_wtires&t=${t}`));
+      mejor = lista.filter((x) => !x.actual && x.id && x.tipo === tipo).sort((a, b) => b.pct - a.pct)[0];
+      if (!mejor) return { ok: false, sinStock: true, txt: `compré un juego de ${tipo.toLowerCase()} pero no aparece aún: Espacio otra vez` };
+    }
     const html = await llamarJuego('garage_tireswitch', { truckid: t, tireid: mejor.id });
     apuntarRespuesta('garage_tireswitch', html);
     const ok = !respuestaMala(html);
     if (ok) store.set('neumaticosT', { ...neumaticosT(), [t]: { tipo: mejor.tipo, pct: mejor.pct, t: Date.now() } });
-    return { ok, txt: ok ? `${mejor.tipo.toLowerCase()} al ${mejor.pct} % montado` : textoRespuesta(html) };
+    return { ok, txt: ok ? `${comprado ? 'comprado y ' : ''}${mejor.tipo.toLowerCase()} al ${mejor.pct} % montado` : textoRespuesta(html) };
   }
 
   function vueltaDesdeLista(cargas) {
@@ -1214,7 +1240,7 @@
         const a = porArreglar.shift();
         ocupado = true;
         marcar(a.c, '…', '#e5e7eb');
-        const nombreA = { comb: '⛽ Repostando', neum: '🛞 Montando neumáticos', dormir: '😴 Mandando a dormir al camionero' }[a.tipo];
+        const nombreA = { comb: '⛽ Repostando', neum: '🛞 Neumáticos (se compran si no hay)', dormir: '😴 Mandando a dormir al camionero' }[a.tipo];
         cartel(`${nombreA} · #${a.c.numero} (${a.c.origen})…`, COLOR_EXTRA[a.tipo], 0);
         try {
           let r;
@@ -3581,6 +3607,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.83': 'Neumáticos desde el Almacén: si no hay juegos de reserva, el mismo Espacio compra uno (2.000 €) y lo monta.',
     '0.82': 'Acciones extra visibles: un cartel grande arriba dice qué se está haciendo (repostar, neumáticos, dormir, coger viaje) y cómo ha ido; la línea del panel se colorea según la acción.',
     '0.81': 'Almacén: coge viajes para las ciudades con camiones libres sin ir a Viajes (respeta las rutas planificadas); arregla los bloqueos en la misma fila con un Espacio (repostar, montar neumáticos, dormir al camionero); y al terminar una carga manda a dormir a los cansados de esa ciudad.',
     '0.80': 'Contratar: si no falta gente en ninguna ciudad, se contrata en la sede.',
