@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.83
+// @version      0.84
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -892,8 +892,11 @@
     apuntarRespuesta('shop_buy', txt);
     let j = null;
     try { j = JSON.parse(txt); } catch (e) { /* no JSON */ }
-    const mal = !j || /^(Info|Error|Warning|Danger)$/i.test(j.errortype || '');
-    return { ok: !mal, txt: j?.completeerror || j?.error || textoRespuesta(txt) };
+    // El juego contesta con errortype «Info» también cuando la compra sale bien (con el nuevo número en
+    // «newamount»): solo es fallo si es Error/Warning o el texto habla de dinero o de no poder
+    const texto = j?.completeerror || j?.error || textoRespuesta(txt);
+    const mal = !j || /^(Error|Warning|Danger)$/i.test(j.errortype || '') || (!('newamount' in j) && /no (tienes|puedes|hay)|insuficiente|dinero/i.test(texto || ''));
+    return { ok: !mal, txt: texto };
   }
   async function neumaticosCamion(t) {
     const tipo = tipoTxt(tipoNeumaticoQueToca());
@@ -905,8 +908,12 @@
       const c = await comprarNeumatico(tipo);
       if (!c.ok) return { ok: false, sinStock: true, txt: `no hay juegos de ${tipo.toLowerCase()} y no pude comprar: ${c.txt || '?'}` };
       comprado = true;
-      lista = leerNeumaticosCamion(await cargarDoc(`index.php?a=garage_truck_wtires&t=${t}`));
-      mejor = lista.filter((x) => !x.actual && x.id && x.tipo === tipo).sort((a, b) => b.pct - a.pct)[0];
+      // El juego tarda un instante en ponerlo en el almacén: se mira hasta 3 veces
+      for (let i = 0; i < 3 && !mejor; i++) {
+        if (i) await new Promise((ok) => setTimeout(ok, 700));
+        lista = leerNeumaticosCamion(await cargarDoc(`index.php?a=garage_truck_wtires&t=${t}`));
+        mejor = lista.filter((x) => !x.actual && x.id && x.tipo === tipo).sort((a, b) => b.pct - a.pct)[0];
+      }
       if (!mejor) return { ok: false, sinStock: true, txt: `compré un juego de ${tipo.toLowerCase()} pero no aparece aún: Espacio otra vez` };
     }
     const html = await llamarJuego('garage_tireswitch', { truckid: t, tireid: mejor.id });
@@ -3607,6 +3614,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.84': 'Neumáticos desde el Almacén: la compra se daba por fallida aunque salía bien (el juego contesta «Info»); ahora compra y monta en la misma pulsación.',
     '0.83': 'Neumáticos desde el Almacén: si no hay juegos de reserva, el mismo Espacio compra uno (2.000 €) y lo monta.',
     '0.82': 'Acciones extra visibles: un cartel grande arriba dice qué se está haciendo (repostar, neumáticos, dormir, coger viaje) y cómo ha ido; la línea del panel se colorea según la acción.',
     '0.81': 'Almacén: coge viajes para las ciudades con camiones libres sin ir a Viajes (respeta las rutas planificadas); arregla los bloqueos en la misma fila con un Espacio (repostar, montar neumáticos, dormir al camionero); y al terminar una carga manda a dormir a los cansados de esa ciudad.',
