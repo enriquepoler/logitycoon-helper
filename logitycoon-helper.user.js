@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.85
+// @version      0.86
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -651,7 +651,8 @@
       const km = num((txt.match(/([\d.]+) km/) || [])[1]);
       // Banderas de origen y destino: su número es el del país (el mismo que el de la estación de la corporación)
       const bandera = (celda) => ((celda?.querySelector('img[src*="flags"]')?.getAttribute('src') || '').match(/(\d+)\.png/) || [])[1] || '';
-      return { n, numero, estado, origen, destino, km, paisOrigen: bandera(r.cells[0]), paisDestino: bandera(r.cells[1]), fila: r };
+      const tipo = (txt.match(/(Defecto|Contenedor|Volquete|Refrigerado|Líquido|Bajo|Químico|Radioactivo|Pesado)/) || [])[1] || '';
+      return { n, numero, estado, origen, destino, km, tipo, paisOrigen: bandera(r.cells[0]), paisDestino: bandera(r.cells[1]), fila: r };
     }).filter((c, i, a) => c.n && a.findIndex((x) => x.n === c.n) === i);
   }
   const esPendiente = (c) => CFG.estadosPendientes.includes(c.estado);
@@ -959,12 +960,29 @@
     const porArreglar = [];
     // Hueco por ciudad para coger viajes desde aquí
     let cupos = {};
+    // Hueco real por ciudad: camiones libres (con camionero) Y remolques de tu tipo libres, menos lo ya aceptado.
+    // Las aceptadas se leen del Almacén al momento (la lista de esta página no tiene las cogidas por detrás).
     const leerCupos = async () => {
       if (!CFG.viajesDesdeAlmacen) return;
       try {
-        const b = balancePorCiudad(await datosFlota());
-        cupos = Object.fromEntries(Object.keys(b).map((x) => [x, cupoCiudad(b, x)]).filter(([, n]) => n > 0));
-      } catch (e) { cupos = {}; }
+        const flota = await datosFlota();
+        const cargasYa = leerCargas(await cargarDoc('index.php?a=warehouse'));
+        const b = balancePorCiudad({ ...flota, cargas: cargasYa });
+        const tipo = CFG.remolque;
+        const remParados = await remolquesLibres(tipo);
+        // Remolques de tu tipo por ciudad: aparcados libres, menos los que salen (cargando/cargado, el garaje aún
+        // los ve aquí), más los que llegan con su carga; menos las aceptadas de ese tipo que salen de allí
+        const cuenta = (estados, campo) => { const o = {}; cargasYa.filter((c) => c.tipo === tipo && estados.includes(c.estado) && c[campo]).forEach((c) => { o[c[campo]] = (o[c[campo]] || 0) + 1; }); return o; };
+        const saliendo = cuenta(['Cargando', 'Cargado'], 'origen');
+        const llegan = cuenta(['Cargando', 'Cargado', 'Conduciendo'], 'destino');
+        const aceptTipo = cuenta(['Aceptado'], 'origen');
+        const remEnCiudad = (x) => Math.max(0, (remParados[x] || 0) - (saliendo[x] || 0)) + (llegan[x] || 0);
+        cupos = Object.fromEntries(Object.keys(b).map((x) => {
+          const camiones = cupoCiudad(b, x);
+          const remolques = remEnCiudad(x) - (aceptTipo[x] || 0);
+          return [x, Math.min(camiones, remolques)];
+        }).filter(([, n]) => n > 0));
+      } catch (e) { console.error('[LTH]', e); cupos = {}; }
     };
     let aceptadosAqui = 0;
     const marcar = (c, txt, color) => {
@@ -3615,6 +3633,7 @@
 
   // ===== 17. Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.86': 'Coger viajes desde el Almacén: ya no coge de más. Contaba con la lista de la página (sin las aceptadas por detrás) y con camiones sin remolque de tu tipo; ahora lee las aceptadas al momento y el hueco es el menor entre camiones libres y remolques de tu tipo libres.',
     '0.85': 'Neumáticos desde el Almacén: «Objeto comprado» cuenta siempre como compra hecha; compra y monta en la misma pulsación.',
     '0.84': 'Neumáticos desde el Almacén: la compra se daba por fallida aunque salía bien (el juego contesta «Info»); ahora compra y monta en la misma pulsación.',
     '0.83': 'Neumáticos desde el Almacén: si no hay juegos de reserva, el mismo Espacio compra uno (2.000 €) y lo monta.',
