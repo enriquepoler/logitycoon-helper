@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.95
+// @version      0.96
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -75,7 +75,6 @@
     modoViajes: 'meVoy',          // 'sesion' = usa tu vuelta medida · 'meVoy' = usa minutosRonda
     minutosRonda: 0,              // lo que tardas en dar la vuelta a la flota (0 = no contar)
     ordenViajes: 'mejorAbajo',
-    repostarBajoPct: 99,
     fuentePorDefecto: 'c',        // c corporación · p público · t tanque
     combustibleEurL: 0,           // lo que pagas por litro (0 = gratis de la corporación)
     viajesPorDia: 7,              // viajes por camión al día, para estimaciones
@@ -101,40 +100,57 @@
     sonidoLlegada: true,          // sonido con el aviso de llegada
     costeRenovarExtra: 0,         // € que vale tu tiempo por renovar cada camión
   };
-  const CAMPOS_AJUSTES = [
-    ['cabina', 'Cabina estándar', 'select', Object.keys(CABINAS)],
-    ['remolque', 'Remolque estándar', 'select', Object.keys(REMOLQUES)],
-    ['licenciaObjetivo', 'Licencia objetivo de los camioneros', 'select', Object.keys(REMOLQUES).slice(1)],
-    ['premium', 'Tengo premium («Asignar todo»)', 'check'],
-    ['premiumTiempos', 'Tengo el premium de tiempos −75 %', 'check'],
-    ['modoViajes', 'Cómo elegir viajes: sesion (vuelta medida) o meVoy (minutos de abajo)', 'select', ['meVoy', 'sesion']],
-    ['minutosRonda', 'Minutos que tardo en dar la vuelta a la flota (0 = no contar)', 'number'],
-    ['ordenViajes', 'Orden de los viajes', 'select', ['mejorAbajo', 'mejorArriba', 'original']],
-    ['repostarBajoPct', 'Repostar camiones por debajo de (%)', 'number'],
-    ['fuentePorDefecto', 'Combustible con Espacio (c corporación, p público, t tanque)', 'select', ['c', 'p', 't']],
-    ['combustibleEurL', 'Precio que pagas por litro (€)', 'number'],
-    ['viajesPorDia', 'Viajes por camión al día (estimaciones)', 'number'],
-    ['kmPorDia', 'Km por camión al día (aviso de renovación)', 'number'],
-    ['edadJubilacion', 'Edad de jubilación de los empleados', 'number'],
-    ['paisesCombustible', 'Países a vigilar del combustible de la corporación (separados por comas; «auto» = donde están tus camiones)', 'text'],
-    ['ciudadSede', 'Ciudad de la sede (para la ruta de vuelta a casa)', 'text'],
-    ['dormirBajoPct', 'Antes de cargar, mandar a dormir a los camioneros por debajo de (%; 0 = no)', 'number'],
-    ['viajesDesdeAlmacen', 'Almacén: coger el mejor viaje para las ciudades con camiones libres sin ir a Viajes', 'check'],
-    ['contarLlegando', 'Almacén: al coger viajes, contar también los camiones que aún vienen de camino (coge antes, más riesgo)', 'check'],
-    ['vueltaEscalonada', 'Almacén escalonado: cada carga avanza en cuanto puede (conducir nada más cargar), sin ir por bloques', 'check'],
-    ['elegirViajeSolo', 'Viajes: al llenarse una ciudad, marcar solo el mejor viaje de la siguiente ciudad con hueco', 'check'],
-    ['modoLista', 'Vuelta desde el Almacén: el Espacio hace la acción de la siguiente carga sin abrirla', 'check'],
-    ['repostarAntesDeDescargar', 'Sin modo lista: antes de empezar a descargar, si hay camiones por repostar, ir primero a la Estación de servicio', 'check'],
-    ['repostarAlTerminar', 'Modo lista: al descargar cada carga, repostar ese camión (corporación) si va bajo', 'check'],
-    ['repostarBajoPct', '… si lleva menos de este % del depósito', 'number'],
-    ['transporteCombustible', 'Velocidad al transportar combustible de refinería a estación', 'select', ['inmediata', 'rapida', 'defecto']],
-    ['refineriaOtroPais', 'Refinerías: incluir llevarlo a otro país si su estación está llena (+2.700 €)', 'check'],
-    ['crudoMaxEurL', 'Rellenar refinerías: precio máximo del crudo en €/L (0 = sin límite)', 'number'],
-    ['colchonDias', 'Días de gastos fijos a guardar antes de comprar camiones', 'number'],
-    ['rondaEncadenada', 'Al acabar las cargas, seguir con Espacio a Almacén/Estación de servicio y de ahí a Viajes', 'check'],
-    ['avisoLlegada', 'Avisar con una notificación cuando lleguen los camiones', 'check'],
-    ['sonidoLlegada', 'Sonido al llegar los camiones', 'check'],
-    ['costeRenovarExtra', 'Valor de tu tiempo por renovar cada camión (€)', 'number'],
+  // La ventana de Ajustes, por secciones. Cada campo: k clave · t tipo (check, select, number, pct, text) ·
+  // l etiqueta · d explicación corta · u unidad · o opciones [valor, texto] · si: solo tiene sentido si ese ajuste está activo
+  const SECCIONES_AJUSTES = [
+    { i: '🚛', t: 'Tu flota', d: 'Lo que usas de normal: con esto se calculan viajes, compras y licencias', c: [
+      { k: 'remolque', t: 'select', l: 'Remolque estándar', o: () => Object.keys(REMOLQUES).map((x) => [x, x]) },
+      { k: 'cabina', t: 'select', l: 'Cabina estándar', o: () => Object.keys(CABINAS).map((x) => [x, `Cabina ${x}`]) },
+      { k: 'licenciaObjetivo', t: 'select', l: 'Licencia objetivo de los camioneros', o: () => Object.keys(REMOLQUES).slice(1).map((x) => [x, x]) },
+      { k: 'ciudadSede', t: 'text', l: 'Ciudad de la sede', d: 'Ruta a casa y ciudad por defecto al contratar' },
+    ] },
+    { i: '⭐', t: 'Premium', d: 'Lo que tienes contratado en el juego', c: [
+      { k: 'premiumTiempos', t: 'check', l: 'Tiempos −75 %', d: 'Cargar, descargar y conducir 4× más rápido' },
+      { k: 'premium', t: 'check', l: '«Asignar todo»' },
+    ] },
+    { i: '📦', t: 'Vuelta desde el Almacén', d: 'Cómo hace el Espacio la vuelta por las cargas', c: [
+      { k: 'modoLista', t: 'check', l: 'Hacer la vuelta desde la lista', d: 'Cada Espacio hace la acción de la siguiente carga sin abrirla' },
+      { k: 'vueltaEscalonada', t: 'check', l: 'Escalonada', d: 'Cada carga avanza en cuanto puede, sin ir por bloques', si: 'modoLista' },
+      { k: 'viajesDesdeAlmacen', t: 'check', l: 'Coger viajes desde el Almacén', d: 'Para las ciudades con camión y remolque libres (P lo pausa)', si: 'modoLista' },
+      { k: 'contarLlegando', t: 'check', l: '…contando los que vienen de camino', d: 'Coge antes, pero con más riesgo de que sobren cargas', si: 'viajesDesdeAlmacen' },
+      { k: 'dormirBajoPct', t: 'pct', l: 'Mandar a dormir camioneros por debajo de', d: '0 = nunca' },
+      { k: 'rondaEncadenada', t: 'check', l: 'Al acabar, seguir a Estación y Viajes', d: 'Con Espacio: Almacén → Estación de servicio → Viajes' },
+    ] },
+    { i: '⛽', t: 'Combustible', d: 'Repostar camiones y lo que te cuesta', c: [
+      { k: 'repostarBajoPct', t: 'pct', l: 'Repostar camiones por debajo de', d: 'Vale para la Estación de servicio y para el repostaje automático. 99 = llenar siempre' },
+      { k: 'repostarAlTerminar', t: 'check', l: 'Repostar cada camión al descargar', d: 'En la vuelta desde la lista, justo antes de descargar', si: 'modoLista' },
+      { k: 'repostarAntesDeDescargar', t: 'check', l: 'Ir a la Estación antes de descargar', d: 'Solo sin el modo lista', si: (a) => !a.modoLista },
+      { k: 'fuentePorDefecto', t: 'select', l: 'Combustible con Espacio en la Estación', o: () => [['c', 'Corporación'], ['p', 'Público'], ['t', 'Tanque']] },
+      { k: 'combustibleEurL', t: 'number', l: 'Lo que pagas por litro', u: '€/L', d: '0 = gratis (corporación)', step: 0.01 },
+      { k: 'paisesCombustible', t: 'text', l: 'Países a vigilar', d: '«auto» = donde están tus camiones; o separados por comas' },
+    ] },
+    { i: '🏭', t: 'Refinerías', c: [
+      { k: 'transporteCombustible', t: 'select', l: 'Transporte refinería → estación', o: () => [['inmediata', 'Inmediato'], ['rapida', 'Rápido (45 min)'], ['defecto', 'Normal (3 h)']] },
+      { k: 'crudoMaxEurL', t: 'number', l: 'Precio máximo del crudo', u: '€/L', d: '0 = sin límite', step: 0.01 },
+      { k: 'refineriaOtroPais', t: 'check', l: 'Llevarlo a otro país si su estación está llena', d: '+2.700 € por envío' },
+    ] },
+    { i: '🗺️', t: 'Viajes', d: 'Cómo se ordenan y eligen los viajes', c: [
+      { k: 'ordenViajes', t: 'select', l: 'Orden de la lista', o: () => [['mejorAbajo', 'Mejor abajo'], ['mejorArriba', 'Mejor arriba'], ['original', 'Como viene']] },
+      { k: 'elegirViajeSolo', t: 'check', l: 'Marcar solo el mejor de la siguiente ciudad', d: 'Al llenarse una ciudad' },
+      { k: 'modoViajes', t: 'select', l: 'Rentabilidad por minuto según', o: () => [['meVoy', 'Los minutos que pongo'], ['sesion', 'Mi vuelta medida']] },
+      { k: 'minutosRonda', t: 'number', l: 'Minutos por vuelta a la flota', u: 'min', d: '0 = no contar', si: (a) => a.modoViajes === 'meVoy' },
+      { k: 'viajesPorDia', t: 'number', l: 'Viajes por camión al día', d: 'Para las estimaciones' },
+    ] },
+    { i: '🔔', t: 'Avisos', c: [
+      { k: 'avisoLlegada', t: 'check', l: 'Avisar cuando lleguen los camiones' },
+      { k: 'sonidoLlegada', t: 'check', l: 'Con sonido', si: 'avisoLlegada' },
+    ] },
+    { i: '💶', t: 'Empresa y compras', c: [
+      { k: 'colchonDias', t: 'number', l: 'Gastos fijos a guardar antes de comprar', u: 'días' },
+      { k: 'kmPorDia', t: 'number', l: 'Km por camión al día', u: 'km', d: 'Para el aviso de renovación' },
+      { k: 'costeRenovarExtra', t: 'number', l: 'Lo que vale tu tiempo por renovar un camión', u: '€' },
+      { k: 'edadJubilacion', t: 'number', l: 'Edad de jubilación', u: 'años' },
+    ] },
   ];
   const AJ = { ...AJUSTES_DEFECTO, ...store.get('ajustes', {}) };
   if (!CABINAS[AJ.cabina]) AJ.cabina = AJUSTES_DEFECTO.cabina;
@@ -304,67 +320,185 @@
     document.body.appendChild(p);
     return p;
   }
-  // Ventana de ajustes: guarda en Tampermonkey y recarga la página
+  // Ventana de ajustes: por secciones, con buscador, interruptores y lo cambiado marcado. Guarda y recarga
   function abrirAjustes() {
     if (document.getElementById('lth-ajustes')) return;
+    const actual = { ...AJUSTES_DEFECTO, ...store.get('ajustes', {}) };
+    const borr = { ...actual };
+    const esc = (x) => String(x).replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
     const fondo = document.createElement('div');
     fondo.id = 'lth-ajustes';
-    fondo.style.cssText = 'position:fixed;inset:0;z-index:100000;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center';
-    const caja = document.createElement('div');
-    caja.style.cssText = 'background:#1f2937;color:#fff;padding:16px;border-radius:10px;font:13px sans-serif;max-height:85vh;overflow:auto;width:420px';
-    caja.innerHTML = '<b style="font-size:15px">Ajustes de LogiTycoon Helper</b><div style="color:#9ca3af;margin:4px 0 10px">Se guardan en Tampermonkey y se mantienen al actualizar el script.</div>';
-    const actual = { ...AJUSTES_DEFECTO, ...store.get('ajustes', {}) };
-    const entradas = {};
-    CAMPOS_AJUSTES.forEach(([clave, etiqueta, tipo, opciones]) => {
-      const fila = document.createElement('label');
-      fila.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:10px;margin:6px 0';
-      const txt = document.createElement('span');
-      txt.textContent = etiqueta;
-      let inp;
-      if (tipo === 'select') {
-        inp = document.createElement('select');
-        opciones.forEach((o) => { const op = document.createElement('option'); op.value = o; op.textContent = clave === 'cabina' ? `Cabina ${o}` : o; inp.appendChild(op); });
-        inp.value = actual[clave];
-      } else if (tipo === 'check') {
-        inp = document.createElement('input');
-        inp.type = 'checkbox';
-        inp.checked = !!actual[clave];
-      } else if (tipo === 'text') {
-        inp = document.createElement('input');
-        inp.type = 'text';
-        inp.value = actual[clave];
-        inp.style.width = '150px';
+    fondo.innerHTML = `<style>
+      #lth-ajustes{position:fixed;inset:0;z-index:100000;background:rgba(3,7,18,.6);display:flex;align-items:center;justify-content:center;font:13px system-ui,sans-serif}
+      #lth-ajustes .caja{background:#111827;color:#e5e7eb;border-radius:14px;width:min(620px,94vw);max-height:90vh;display:flex;flex-direction:column;box-shadow:0 20px 60px rgba(0,0,0,.5);border:1px solid #374151}
+      #lth-ajustes .cab{padding:14px 18px 10px;border-bottom:1px solid #1f2937}
+      #lth-ajustes .cab h2{margin:0;font-size:17px;color:#fff;display:flex;align-items:center;gap:8px}
+      #lth-ajustes .cab p{margin:2px 0 10px;color:#9ca3af;font-size:12px}
+      #lth-ajustes .buscar{width:100%;box-sizing:border-box;background:#1f2937;border:1px solid #374151;color:#fff;border-radius:8px;padding:7px 10px;font-size:13px}
+      #lth-ajustes .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+      #lth-ajustes .chip{background:#1f2937;border:1px solid #374151;border-radius:999px;padding:2px 9px;cursor:pointer;font-size:12px;color:#d1d5db}
+      #lth-ajustes .chip:hover{border-color:#60a5fa;color:#fff}
+      #lth-ajustes .cuerpo{overflow:auto;padding:6px 18px 12px}
+      #lth-ajustes .sec{margin-top:12px;background:#0b1220;border:1px solid #1f2937;border-radius:12px;overflow:hidden}
+      #lth-ajustes .sec>.t{display:flex;align-items:center;gap:10px;padding:10px 12px;cursor:pointer;user-select:none}
+      #lth-ajustes .sec>.t .ico{font-size:20px;width:28px;text-align:center}
+      #lth-ajustes .sec>.t b{font-size:14px;color:#fff}
+      #lth-ajustes .sec>.t small{display:block;color:#9ca3af;font-size:11.5px}
+      #lth-ajustes .sec>.t .fl{margin-left:auto;color:#6b7280;transition:transform .15s}
+      #lth-ajustes .sec.cerrada>.t .fl{transform:rotate(-90deg)}
+      #lth-ajustes .sec.cerrada .filas{display:none}
+      #lth-ajustes .fila{display:flex;align-items:center;gap:12px;padding:9px 12px;border-top:1px solid #1a2333}
+      #lth-ajustes .fila.off{opacity:.38}
+      #lth-ajustes .fila .txt{flex:1;min-width:0}
+      #lth-ajustes .fila .txt span{color:#f3f4f6}
+      #lth-ajustes .fila .txt small{display:block;color:#8b95a7;font-size:11.5px;margin-top:1px}
+      #lth-ajustes .punto{width:7px;height:7px;border-radius:50%;background:#f59e0b;display:inline-block;margin-left:6px;vertical-align:middle}
+      #lth-ajustes .rst{background:none;border:0;color:#6b7280;cursor:pointer;font-size:13px;padding:0 2px}
+      #lth-ajustes .rst:hover{color:#f59e0b}
+      #lth-ajustes .ctl input[type=text],#lth-ajustes .ctl input[type=number],#lth-ajustes .ctl select{background:#1f2937;border:1px solid #374151;color:#fff;border-radius:7px;padding:5px 8px;font-size:13px}
+      #lth-ajustes .ctl input[type=number]{width:80px;text-align:right}
+      #lth-ajustes .ctl input[type=text]{width:150px}
+      #lth-ajustes .u{color:#9ca3af;margin-left:4px;font-size:12px}
+      #lth-ajustes .sw{position:relative;width:40px;height:22px;flex:none;display:inline-block}
+      #lth-ajustes .sw input{opacity:0;width:0;height:0}
+      #lth-ajustes .sw i{position:absolute;inset:0;background:#374151;border-radius:999px;transition:.15s;cursor:pointer}
+      #lth-ajustes .sw i:before{content:'';position:absolute;width:16px;height:16px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.15s}
+      #lth-ajustes .sw input:checked+i{background:#22c55e}
+      #lth-ajustes .sw input:checked+i:before{transform:translateX(18px)}
+      #lth-ajustes .seg{display:inline-flex;background:#1f2937;border:1px solid #374151;border-radius:8px;overflow:hidden}
+      #lth-ajustes .seg button{background:none;border:0;color:#d1d5db;padding:5px 9px;cursor:pointer;font-size:12px}
+      #lth-ajustes .seg button.on{background:#2563eb;color:#fff}
+      #lth-ajustes .pct{display:flex;align-items:center;gap:8px}
+      #lth-ajustes .pct input[type=range]{width:120px;accent-color:#3b82f6}
+      #lth-ajustes .pct output{width:42px;text-align:right;font-variant-numeric:tabular-nums;color:#fff;font-weight:600}
+      #lth-ajustes .pie{display:flex;gap:8px;align-items:center;padding:12px 18px;border-top:1px solid #1f2937}
+      #lth-ajustes .pie .cambios{color:#f59e0b;font-size:12px;margin-right:auto}
+      #lth-ajustes .pie button{border:0;border-radius:8px;padding:7px 14px;cursor:pointer;font-size:13px;color:#fff}
+      #lth-ajustes .vacio{color:#9ca3af;text-align:center;padding:24px}
+    </style>
+    <div class="caja">
+      <div class="cab"><h2>⚙️ Ajustes <span style="color:#6b7280;font-weight:400;font-size:12px">LogiTycoon Helper</span></h2>
+        <p>Se guardan en Tampermonkey y se mantienen al actualizar. <span class="punto"></span> = cambiado respecto al valor por defecto.</p>
+        <input class="buscar" placeholder="🔍 Buscar ajuste… (p. ej. repostar, dormir, viajes)">
+        <div class="chips"></div></div>
+      <div class="cuerpo"></div>
+      <div class="pie"><span class="cambios"></span></div>
+    </div>`;
+    const cuerpo = fondo.querySelector('.cuerpo');
+    const chips = fondo.querySelector('.chips');
+    const filas = [];
+    const activo = (c) => !c.si || (typeof c.si === 'function' ? c.si(borr) : !!borr[c.si]);
+    const pintarEstado = () => {
+      filas.forEach(({ c, fila, mark }) => {
+        fila.classList.toggle('off', !activo(c));
+        mark.style.display = String(borr[c.k]) !== String(AJUSTES_DEFECTO[c.k]) ? '' : 'none';
+      });
+      const n = Object.keys(borr).filter((k) => String(borr[k]) !== String(actual[k])).length;
+      fondo.querySelector('.cambios').textContent = n ? `${n} cambio(s) sin guardar` : '';
+    };
+    const control = (c) => {
+      const v = borr[c.k];
+      const caja = document.createElement('div');
+      caja.className = 'ctl';
+      const poner = (x) => { borr[c.k] = x; pintarEstado(); };
+      if (c.t === 'check') {
+        caja.innerHTML = `<label class="sw"><input type="checkbox" ${v ? 'checked' : ''}><i></i></label>`;
+        caja.querySelector('input').onchange = (e) => poner(e.target.checked);
+      } else if (c.t === 'select') {
+        const ops = c.o();
+        if (ops.length <= 3) {
+          // Pocas opciones: botones de un toque
+          caja.innerHTML = `<div class="seg">${ops.map(([val, txt]) => `<button type="button" data-v="${esc(val)}" class="${String(val) === String(v) ? 'on' : ''}">${esc(txt)}</button>`).join('')}</div>`;
+          caja.querySelectorAll('button').forEach((b) => { b.onclick = () => { caja.querySelectorAll('button').forEach((y) => y.classList.toggle('on', y === b)); poner(b.dataset.v); }; });
+        } else {
+          caja.innerHTML = `<select>${ops.map(([val, txt]) => `<option value="${esc(val)}" ${String(val) === String(v) ? 'selected' : ''}>${esc(txt)}</option>`).join('')}</select>`;
+          caja.querySelector('select').onchange = (e) => poner(e.target.value);
+        }
+      } else if (c.t === 'pct') {
+        caja.innerHTML = `<div class="pct"><input type="range" min="0" max="100" step="1" value="${Number(v) || 0}"><output>${Number(v) || 0} %</output></div>`;
+        const r = caja.querySelector('input');
+        r.oninput = () => { caja.querySelector('output').textContent = `${r.value} %`; poner(Number(r.value)); };
+      } else if (c.t === 'text') {
+        caja.innerHTML = `<input type="text" value="${esc(v)}">`;
+        caja.querySelector('input').oninput = (e) => poner(e.target.value);
       } else {
-        inp = document.createElement('input');
-        inp.type = 'number';
-        inp.step = 'any';
-        inp.value = actual[clave];
-        inp.style.width = '80px';
+        caja.innerHTML = `<input type="number" step="${c.step || 'any'}" value="${esc(v)}">${c.u ? `<span class="u">${c.u}</span>` : ''}`;
+        caja.querySelector('input').oninput = (e) => poner(Number(e.target.value) || 0);
       }
-      if (tipo !== 'check') inp.style.cssText += ';background:#111827;color:#fff;border:1px solid #4b5563;border-radius:4px;padding:2px 4px';
-      entradas[clave] = [inp, tipo];
-      fila.append(txt, inp);
-      caja.appendChild(fila);
+      return caja;
+    };
+    const plegadas = store.get('ajustesPlegados', {});
+    SECCIONES_AJUSTES.forEach((sec) => {
+      const el = document.createElement('div');
+      el.className = `sec${plegadas[sec.t] ? ' cerrada' : ''}`;
+      el.innerHTML = `<div class="t"><span class="ico">${sec.i}</span><div><b>${sec.t}</b>${sec.d ? `<small>${sec.d}</small>` : ''}</div><span class="fl">▾</span></div><div class="filas"></div>`;
+      el.querySelector('.t').onclick = () => { el.classList.toggle('cerrada'); store.set('ajustesPlegados', { ...store.get('ajustesPlegados', {}), [sec.t]: el.classList.contains('cerrada') }); };
+      const cont = el.querySelector('.filas');
+      sec.c.forEach((c) => {
+        const fila = document.createElement('div');
+        fila.className = 'fila';
+        fila.innerHTML = `<div class="txt"><span>${c.l}</span><span class="punto" title="Cambiado"></span>${c.d ? `<small>${c.d}</small>` : ''}</div>`;
+        const mark = fila.querySelector('.punto');
+        const rst = document.createElement('button');
+        rst.className = 'rst';
+        rst.title = `Volver al valor por defecto (${AJUSTES_DEFECTO[c.k]})`;
+        rst.textContent = '↺';
+        let ctl = control(c);
+        rst.onclick = () => { borr[c.k] = AJUSTES_DEFECTO[c.k]; const nuevo = control(c); ctl.replaceWith(nuevo); ctl = nuevo; pintarEstado(); };
+        fila.append(ctl, rst);
+        cont.appendChild(fila);
+        filas.push({ c, fila, mark, sec: el, texto: `${sec.t} ${c.l} ${c.d || ''} ${c.k}`.toLowerCase() });
+      });
+      cuerpo.appendChild(el);
+      const chip = document.createElement('span');
+      chip.className = 'chip';
+      chip.textContent = `${sec.i} ${sec.t}`;
+      chip.onclick = () => { el.classList.remove('cerrada'); el.scrollIntoView({ behavior: 'smooth', block: 'start' }); };
+      chips.appendChild(chip);
     });
-    const pie = document.createElement('div');
-    pie.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;margin-top:12px';
-    const mk = (texto, color, fn) => { const b = document.createElement('button'); b.textContent = texto; b.style.cssText = `background:${color};color:#fff;border:0;border-radius:5px;padding:6px 12px;cursor:pointer`; b.onclick = fn; return b; };
+    const vacio = document.createElement('div');
+    vacio.className = 'vacio';
+    vacio.textContent = 'Ningún ajuste coincide con la búsqueda';
+    vacio.style.display = 'none';
+    cuerpo.appendChild(vacio);
+    fondo.querySelector('.buscar').oninput = (e) => {
+      const q = e.target.value.trim().toLowerCase();
+      let alguno = false;
+      cuerpo.querySelectorAll('.sec').forEach((el) => {
+        const suyas = filas.filter((f) => f.sec === el);
+        suyas.forEach((f) => { f.fila.style.display = !q || f.texto.includes(q) ? '' : 'none'; });
+        const ver = suyas.some((f) => f.fila.style.display !== 'none');
+        el.style.display = ver ? '' : 'none';
+        if (q && ver) el.classList.remove('cerrada');
+        alguno = alguno || ver;
+      });
+      vacio.style.display = alguno ? 'none' : '';
+    };
+    const pie = fondo.querySelector('.pie');
+    const mk = (texto, color, fn) => { const b = document.createElement('button'); b.textContent = texto; b.style.background = color; b.onclick = fn; return b; };
     pie.append(
-      mk('Valores por defecto', '#6b7280', () => { store.set('ajustes', {}); location.reload(); }),
-      mk('Cancelar', '#4b5563', () => fondo.remove()),
+      mk('Todo por defecto', '#4b5563', () => { if (confirm('¿Volver todos los ajustes a sus valores por defecto?')) { store.set('ajustes', {}); location.reload(); } }),
+      mk('Cancelar', '#374151', () => fondo.remove()),
       mk('Guardar', '#2563eb', () => {
+        // Solo se guardan las claves conocidas (así no se arrastran ajustes que ya no existen)
         const nuevo = {};
-        Object.entries(entradas).forEach(([k, [inp, tipo]]) => {
-          nuevo[k] = tipo === 'check' ? inp.checked : tipo === 'number' ? Number(inp.value) || 0 : inp.value;
-        });
+        Object.keys(AJUSTES_DEFECTO).forEach((k) => { nuevo[k] = borr[k]; });
         store.set('ajustes', nuevo);
         location.reload();
       }),
     );
-    caja.appendChild(pie);
-    fondo.appendChild(caja);
+    pintarEstado();
     fondo.addEventListener('click', (e) => { if (e.target === fondo) fondo.remove(); });
+    // Con la ventana abierta, las teclas no llegan a los atajos del juego ni del script (escribir, Espacio en un
+    // interruptor…); solo Escape, que la cierra
+    const teclas = (e) => {
+      if (!document.getElementById('lth-ajustes')) { window.removeEventListener('keydown', teclas, true); return; }
+      if (e.key === 'Escape') { fondo.remove(); window.removeEventListener('keydown', teclas, true); e.stopPropagation(); return; }
+      e.stopPropagation();
+    };
+    window.addEventListener('keydown', teclas, true);
     document.body.appendChild(fondo);
+    setTimeout(() => fondo.querySelector('.buscar').focus(), 50);
   }
 
   function boton(texto, fn) {
@@ -460,6 +594,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.96': 'Ajustes rehechos: por secciones (flota, premium, Almacén, combustible, refinerías, viajes, avisos, empresa) con explicación, buscador, interruptores, deslizadores para los %, botones para pocas opciones, un punto naranja en lo cambiado y ↺ para volver al valor por defecto. Los que dependen de otro se atenúan si ese está apagado. Arreglado: el % de repostar salía dos veces (era el mismo ajuste y una casilla pisaba a la otra).',
     '0.95': 'Repostar en el modo lista: ahora al ir a descargar (justo antes), no al terminar, para que llene mientras descarga. Si el juego no dejara descargar mientras reposta, la carga espera un momento y se sigue con las demás.',
     '0.94': 'Rutas con N camiones: nunca se piden más viajes que camiones con remolque libres en la ciudad de salida (antes pedías 9, había 6 y te hacía coger 9). Si faltan, el panel lo dice y un botón añade los que faltan desde la siguiente ciudad más cercana, con su propia cuenta por tramo. Los camiones que aún vienen de camino ya no cuentan como libres para salir.',
     '0.93': 'Menos lecturas: el token ya no se lee en cada carga de página, solo cuando el juego lo rechaza (una vez por sesión). Repostar al terminar no añade lecturas: el camión se apunta con las que ya se hacían al asignar o al comprobar el combustible, y se borra al terminar la carga.',
