@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.94
+// @version      0.95
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -90,7 +90,7 @@
     contarLlegando: false,        // al coger desde el Almacén, contar también los camiones que vienen de camino
     elegirViajeSolo: true,        // en Viajes: al llenarse una ciudad, marcar solo el mejor viaje de la siguiente con hueco
     repostarAntesDeDescargar: true, // sin el modo lista: al ir a empezar a descargar, si hay camiones por repostar, ir antes a la Estación de servicio
-    repostarAlTerminar: true,     // modo lista: al terminar una carga, repostar ese camión (corporación) si va bajo
+    repostarAlTerminar: true,     // modo lista: al llegar una carga (al ir a descargar), repostar ese camión (corporación) si va bajo
     repostarBajoPct: 60,          // … si lleva menos de este % del depósito
     transporteCombustible: 'inmediata', // refinería → estación: 'defecto' (3 h), 'rapida' (45 min) o 'inmediata'
     refineriaOtroPais: false,     // si su estación está llena, ¿proponer llevarlo a otro país (+2.700 €)?
@@ -125,7 +125,7 @@
     ['elegirViajeSolo', 'Viajes: al llenarse una ciudad, marcar solo el mejor viaje de la siguiente ciudad con hueco', 'check'],
     ['modoLista', 'Vuelta desde el Almacén: el Espacio hace la acción de la siguiente carga sin abrirla', 'check'],
     ['repostarAntesDeDescargar', 'Sin modo lista: antes de empezar a descargar, si hay camiones por repostar, ir primero a la Estación de servicio', 'check'],
-    ['repostarAlTerminar', 'Modo lista: al terminar cada carga, repostar ese camión (corporación) si va bajo', 'check'],
+    ['repostarAlTerminar', 'Modo lista: al descargar cada carga, repostar ese camión (corporación) si va bajo', 'check'],
     ['repostarBajoPct', '… si lleva menos de este % del depósito', 'number'],
     ['transporteCombustible', 'Velocidad al transportar combustible de refinería a estación', 'select', ['inmediata', 'rapida', 'defecto']],
     ['refineriaOtroPais', 'Refinerías: incluir llevarlo a otro país si su estación está llena (+2.700 €)', 'check'],
@@ -460,6 +460,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.95': 'Repostar en el modo lista: ahora al ir a descargar (justo antes), no al terminar, para que llene mientras descarga. Si el juego no dejara descargar mientras reposta, la carga espera un momento y se sigue con las demás.',
     '0.94': 'Rutas con N camiones: nunca se piden más viajes que camiones con remolque libres en la ciudad de salida (antes pedías 9, había 6 y te hacía coger 9). Si faltan, el panel lo dice y un botón añade los que faltan desde la siguiente ciudad más cercana, con su propia cuenta por tramo. Los camiones que aún vienen de camino ya no cuentan como libres para salir.',
     '0.93': 'Menos lecturas: el token ya no se lee en cada carga de página, solo cuando el juego lo rechaza (una vez por sesión). Repostar al terminar no añade lecturas: el camión se apunta con las que ya se hacían al asignar o al comprobar el combustible, y se borra al terminar la carga.',
     '0.92': 'Acciones desde el Almacén con «¡Solicitud no válida!»: era el token de la sesión guardado de la vez anterior; al volver a entrar en el juego cambia. Ahora, si el juego lo rechaza, se renueva solo (una lectura por sesión) y se repite la acción. Repostar al terminar sin lecturas de más: el camión se apunta con las lecturas que ya se hacían al asignar o al mirar el combustible, y se olvida al terminar.',
@@ -2567,27 +2568,34 @@
       }
       const php = fase === 'Aceptado' ? 'freight_loading' : ACCION_LISTA[fase]?.php;
       if (!php) return { ok: false, txt: 'no sé qué hacer en este estado' };
-      if (!tok) await tokenJuego(await cargarDoc(`index.php?a=freight&n=${c.n}`));
-      const html = await llamarJuego(php, { f: c.n, token: store.get('tokenJuego', '') });
-      apuntarRespuesta(php, html);
-      // Al terminar, el camión queda libre en el destino: se reposta ya si va bajo. La ficha de una carga llegada
-      // no enseña ni el camión ni el depósito, así que se usa lo apuntado al mandarla a conducir: lo que llevaba
-      // menos lo que gasta el viaje. Si no se sabe cuánto lleva, se reposta igual.
-      if (fase === 'Descargado' && CFG.repostarAlTerminar && !respuestaMala(html)) {
-        const t = store.get('camionCarga', {})[c.n]?.t;
+      // Al llegar, antes de descargar: se reposta ya el camión si va bajo, para que vaya llenando mientras descarga
+      // y esté listo cuanto antes. La ficha de una carga llegada no enseña ni el camión ni el depósito: se usa lo
+      // apuntado al mandarla a conducir (lo que llevaba menos lo que gasta el viaje). Si no se sabe, se reposta igual.
+      if (fase === 'Llegado' && CFG.repostarAlTerminar) {
+        const reg = store.get('camionCarga', {})[c.n];
         const comb = store.get('combustibleCarga', {})[c.n];
         const queda = comb ? comb.lleva - comb.gasto : NaN;
         const bajo = !comb || !isFinite(queda) || queda < comb.cabe * CFG.repostarBajoPct / 100;
-        // Ya no hace falta recordarlo
-        const tc = store.get('camionCarga', {}); delete tc[c.n]; store.set('camionCarga', tc);
-        const cc = store.get('combustibleCarga', {}); delete cc[c.n]; store.set('combustibleCarga', cc);
-        if (!t) extra = ' · ⛽ no sé qué camión era: no repostado';
-        else if (bajo) {
-          const rr = await repostarCamion(t);
+        if (!reg?.t) extra = ' · ⛽ no sé qué camión era: no repostado';
+        else if (bajo && !reg.repostado) {
+          const rr = await repostarCamion(reg.t);
           const cuanto = comb && isFinite(queda) ? ` (le quedan ~${fmt(Math.max(0, queda))}/${fmt(comb.cabe)} L)` : '';
           extra = rr.ok ? ` · ⛽ repostando${cuanto}` : ` · ⛽ no pude repostar: ${rr.txt || '?'}`;
-          cartel(rr.ok ? `⛽ #${c.numero} terminada y repostando${cuanto} ✓` : `✗ #${c.numero} terminada, pero no pude repostar: ${rr.txt || '?'}`, rr.ok ? COLOR_EXTRA.ok : COLOR_EXTRA.mal, rr.ok ? 2000 : 4000);
+          if (rr.ok) { const tc = store.get('camionCarga', {}); if (tc[c.n]) { tc[c.n].repostado = true; store.set('camionCarga', tc); } }
+          cartel(rr.ok ? `⛽ #${c.numero} repostando${cuanto} · descargando…` : `✗ #${c.numero}: no pude repostar: ${rr.txt || '?'}`, rr.ok ? COLOR_EXTRA.comb : COLOR_EXTRA.mal, rr.ok ? 1500 : 4000);
         }
+      }
+      if (!tok) await tokenJuego(await cargarDoc(`index.php?a=freight&n=${c.n}`));
+      const html = await llamarJuego(php, { f: c.n, token: store.get('tokenJuego', '') });
+      apuntarRespuesta(php, html);
+      // Si el juego no deja descargar mientras reposta, se espera un poco y se sigue con las demás
+      if (fase === 'Llegado' && respuestaMala(html) && /repost|combustib|ocupad/i.test(textoRespuesta(html) || '')) {
+        return { ok: false, frenada: true, txt: `${textoRespuesta(html)} · se descarga en cuanto acabe de repostar` };
+      }
+      // Al terminar ya no hace falta recordar el camión de la carga
+      if (fase === 'Descargado' && !respuestaMala(html)) {
+        const tc = store.get('camionCarga', {}); delete tc[c.n]; store.set('camionCarga', tc);
+        const cc = store.get('combustibleCarga', {}); delete cc[c.n]; store.set('combustibleCarga', cc);
       }
       // Neumáticos gastados: no puede salir. Se apunta el camión para cambiárselos (en Garaje o desde aquí)
       if (respuestaMala(html) && /neum/i.test(textoRespuesta(html))) {
