@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.88
+// @version      0.89
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -460,6 +460,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.89': 'Neumáticos desde el Almacén: al arreglar una carga bloqueada por neumáticos, se montan y se manda a conducir en la misma pulsación (antes se ponía en verde sin haber salido y la lista volvía a ella más tarde para mandarla). Repostando o durmiendo se queda en azul hasta que sale. Ya no se apunta dos veces el mismo arreglo.',
     '0.88': 'Coger viajes desde el Almacén, rehecho: todo se lee al momento (antes el garaje venía de una caché de 45 s y un camión que ya había salido seguía contando en su ciudad); los que vienen de camino ya no cuentan (ajuste para volver a contarlos); tope global de cargas = camiones; y justo antes de aceptar se relee el Almacén. Nuevo: P o el botón «⏸ Pausar coger viajes» para acabar sin cargas. Repostaje: en el modo lista ya no te manda a la Estación antes de descargar (se pisaba con el resto); cada camión se reposta al terminar su carga si lleva menos del 60 %.',
     '0.87': 'Revisión general: código ordenado por bloques con índice; todas las llamadas al juego van por una sola fila con el mismo ritmo (antes había tres copias); el neto previsto de Viajes cede el paso a tus pulsaciones; tras «terminar» el hueco para coger viajes se recalcula agrupado (cada 8 s como mucho); comentarios de ajustes corregidos.',
     '0.86': 'Coger viajes desde el Almacén: ya no coge de más. Contaba con la lista de la página (sin las aceptadas por detrás) y con camiones sin remolque de tu tipo; ahora lee las aceptadas al momento y el hueco es el menor entre camiones libres y remolques de tu tipo libres.',
@@ -2411,6 +2412,26 @@
     // su carga (y, si aun así no le llega, al ir a conducir). Antes las dos cosas se pisaban: el aviso de ir a
     // repostar se quedaba guardado y un Espacio que el panel decía «terminar» o «coger viaje» te llevaba a la Estación.
 
+    // Lo que se apunta cuando una acción sale bien (también tras arreglar una carga bloqueada y mandarla)
+    const hecho = (c, fase, r) => {
+      apuntarClic(fase, c.n); // cronómetro de vuelta: cuenta igual que pulsar el botón en la carga
+      if (esPendiente({ estado: fase })) store.set('faseRonda', fase);
+      if (fase === 'Llegado' || fase === 'Descargado') store.set('sinRecursos', {});
+      if (r.nuevo) c.estado = r.nuevo;
+      if (c.estado === 'Cargando' || c.estado === 'Descargando') c.listoEn = Date.now() + segAccion() * 1000;
+      if (c.estado === 'Conduciendo') c.listoEn = Date.now() + segConducir(c) * 1000;
+      if (fase === 'Descargado') {
+        // Camión libre: hueco para coger viaje y, si su camionero está cansado, a dormir ya (antes de que bloquee)
+        store.set('flota.cache', null);
+        if (CFG.dormirBajoPct) camionerosCansados(true).then((l) => {
+          const aqui = l.filter((x) => normCiudad(x.loc) === normCiudad(c.destino) && !cansados.some((y) => y.e === x.e));
+          if (aqui.length) { cansados.push(...aqui); if (!ocupado) pintarDormir(); }
+        }).catch(() => {});
+      }
+      marcar(c, r.txt, '#dcfce7');
+      guardarRonda(cargas);
+      if (c.estado !== 'Aceptado') actual = c.n; // tras asignar, la misma carga sigue (falta cargarla)
+    };
     async function hacer(c) {
       const fase = c.estado;
       const tok = await tokenJuego(null);
@@ -2502,7 +2523,7 @@
             const gastados = [...scan.gastados.filter((g) => g.t !== tid), { t: tid, nombre, loc: c.origen, tipo: '?', pct }];
             store.set('neumScan', { ...scan, t: Date.now(), gastados });
             bloq.neumaticos.set(tid, { nombre, loc: c.origen, tipo: '?', pct });
-            porArreglar.push({ tipo: 'neum', c, t: tid });
+            if (!porArreglar.some((x) => x.tipo === 'neum' && x.c.n === c.n)) porArreglar.push({ tipo: 'neum', c, t: tid });
           }
         } catch (e) { console.error('[LTH]', e); }
         return { ok: false, txt: `🛞 ${textoRespuesta(html)}`, neum: true };
@@ -2511,7 +2532,7 @@
       if (respuestaMala(html) && /dorm|descans|cansad|sueño|energ/i.test(textoRespuesta(html))) {
         try {
           const cam = camionDeCarga(await cargarDoc(`index.php?a=freight&n=${c.n}`));
-          if (cam.e && !dormidos()[cam.e]) porArreglar.push({ tipo: 'dormir', c, e: cam.e, energia: cam.energia });
+          if (cam.e && !dormidos()[cam.e] && !porArreglar.some((x) => x.tipo === 'dormir' && x.e === cam.e)) porArreglar.push({ tipo: 'dormir', c, e: cam.e, energia: cam.energia });
         } catch (e) { /* sin camionero */ }
         return { ok: false, frenada: true, descanso: true, txt: `${textoRespuesta(html)}${despiertanEn() ? ` · despiertan en ~${despiertanEn()} s` : ' · Z: mandar a dormir a los cansados'}` };
       }
@@ -2546,12 +2567,28 @@
           else if (a.tipo === 'neum') r = await neumaticosCamion(a.t);
           else r = await dormirEmpleado(a.e, a.energia);
           if (r.ok) {
-            marcar(a.c, a.tipo === 'comb' ? '⛽ repostando ✓' : a.tipo === 'neum' ? `🛞 ${r.txt} ✓` : `😴 durmiendo ✓ (~${segDormir(a.energia)} s)`, '#dcfce7');
             saltadasAqui.delete(a.c.n);
             bloq.combustible.delete(a.c.n); bloq.neumaticos.delete(a.t); bloq.descanso.delete(a.c.n); pintarBloqueos();
-            // Vuelve a la cola cuando esté listo
-            aplazadas[a.c.n] = Date.now() + (a.tipo === 'comb' ? 25 : a.tipo === 'neum' ? 1 : segDormir(a.energia) + 2) * 1000;
-            cartel(`${nombreA} · #${a.c.numero} ✓${a.tipo === 'dormir' ? ` (despierta en ~${segDormir(a.energia)} s)` : a.tipo === 'comb' ? ' (sale en cuanto acabe)' : ''}`, COLOR_EXTRA.ok);
+            // Si quedan arreglos repetidos de esta misma carga, fuera
+            for (let i = porArreglar.length - 1; i >= 0; i--) if (porArreglar[i].c.n === a.c.n && porArreglar[i].tipo === a.tipo) porArreglar.splice(i, 1);
+            if (a.tipo === 'neum' && a.c.estado === 'Cargado') {
+              // Neumáticos puestos: se manda a conducir en la misma pulsación (en verde solo cuando ya ha salido)
+              cartel(`🛞 #${a.c.numero}: neumáticos puestos ✓ · mandando a conducir…`, COLOR_EXTRA.neum, 0);
+              const r2 = await hacer(a.c);
+              if (r2.ok) {
+                hecho(a.c, 'Cargado', { ...r2, txt: `🛞 neumáticos cambiados · ${r2.txt}` });
+                cartel(`🛞 #${a.c.numero}: neumáticos cambiados y conduciendo ✓`, COLOR_EXTRA.ok);
+              } else {
+                marcar(a.c, `🛞 neumáticos puestos, pero no sale: ${r2.txt}`, '#fed7aa');
+                aplazadas[a.c.n] = Date.now() + 8000;
+                cartel(`🛞 #${a.c.numero}: neumáticos puestos, pero no sale: ${r2.txt}`, COLOR_EXTRA.mal, 4000);
+              }
+            } else {
+              // Repostando o durmiendo: aún no ha salido, así que en azul (pendiente), no en verde
+              marcar(a.c, a.tipo === 'comb' ? '⛽ repostando: sale en cuanto acabe' : a.tipo === 'neum' ? `🛞 ${r.txt}: pendiente de salir` : `😴 durmiendo (~${segDormir(a.energia)} s): luego sale`, '#dbeafe');
+              aplazadas[a.c.n] = Date.now() + (a.tipo === 'comb' ? 25 : a.tipo === 'neum' ? 1 : segDormir(a.energia) + 2) * 1000;
+              cartel(`${nombreA} · #${a.c.numero} ✓${a.tipo === 'dormir' ? ` (despierta en ~${segDormir(a.energia)} s)` : a.tipo === 'comb' ? ' (sale en cuanto acabe)' : ''}`, COLOR_EXTRA.ok);
+            }
           } else if (r.sinStock) {
             marcar(a.c, `🛞 ${r.txt}: botón «Cambiarlos» abajo para comprar`, '#fed7aa');
             cartel(`🛞 ${r.txt}`, COLOR_EXTRA.mal, 4000);
@@ -2608,25 +2645,8 @@
       try {
         const fase = c.estado;
         const r = await hacer(c);
-        if (r.ok) {
-          apuntarClic(fase, c.n); // cronómetro de vuelta: cuenta igual que pulsar el botón en la carga
-          if (esPendiente({ estado: fase })) store.set('faseRonda', fase);
-          if (fase === 'Llegado' || fase === 'Descargado') store.set('sinRecursos', {});
-          if (r.nuevo) c.estado = r.nuevo;
-          if (c.estado === 'Cargando' || c.estado === 'Descargando') c.listoEn = Date.now() + segAccion() * 1000;
-          if (c.estado === 'Conduciendo') c.listoEn = Date.now() + segConducir(c) * 1000;
-          if (fase === 'Descargado') {
-            // Camión libre: hueco para coger viaje y, si su camionero está cansado, a dormir ya (antes de que bloquee)
-            store.set('flota.cache', null);
-            if (CFG.dormirBajoPct) camionerosCansados(true).then((l) => {
-              const aqui = l.filter((x) => normCiudad(x.loc) === normCiudad(c.destino) && !cansados.some((y) => y.e === x.e));
-              if (aqui.length) { cansados.push(...aqui); if (!ocupado) pintarDormir(); }
-            }).catch(() => {});
-          }
-          marcar(c, r.txt, '#dcfce7');
-          guardarRonda(cargas);
-          if (c.estado !== 'Aceptado') actual = c.n; // tras asignar, la misma carga sigue (falta cargarla)
-        } else {
+        if (r.ok) hecho(c, fase, r);
+        else {
           marcar(c, `${r.frenada ? '⏸' : '✗'} ${r.txt}`, r.sinCombustible || r.neum ? '#fed7aa' : r.frenada ? '#fef9c3' : '#fee2e2');
           // Las frenadas no se saltan: se aplazan un rato (lo que falte para que despierten, o unos segundos)
           // y mientras se sigue con las demás cargas, en vez de reintentar la misma una y otra vez
