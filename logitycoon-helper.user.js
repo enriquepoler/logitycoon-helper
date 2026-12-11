@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.87
+// @version      0.88
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -87,8 +87,11 @@
     modoLista: true,              // hacer la vuelta desde el Almacén, sin abrir cada carga
     vueltaEscalonada: true,       // en la lista: cada carga avanza en cuanto puede (conducir nada más cargar), sin ir por bloques
     viajesDesdeAlmacen: true,     // en la lista del Almacén, coger el mejor viaje para las ciudades con camiones libres
+    contarLlegando: false,        // al coger desde el Almacén, contar también los camiones que vienen de camino
     elegirViajeSolo: true,        // en Viajes: al llenarse una ciudad, marcar solo el mejor viaje de la siguiente con hueco
-    repostarAntesDeDescargar: true, // al ir a empezar a descargar, si hay camiones por repostar, ir antes a la Estación de servicio
+    repostarAntesDeDescargar: true, // sin el modo lista: al ir a empezar a descargar, si hay camiones por repostar, ir antes a la Estación de servicio
+    repostarAlTerminar: true,     // modo lista: al terminar una carga, repostar ese camión (corporación) si va bajo
+    repostarBajoPct: 60,          // … si lleva menos de este % del depósito
     transporteCombustible: 'inmediata', // refinería → estación: 'defecto' (3 h), 'rapida' (45 min) o 'inmediata'
     refineriaOtroPais: false,     // si su estación está llena, ¿proponer llevarlo a otro país (+2.700 €)?
     crudoMaxEurL: 0,              // rellenar refinerías: saltar países con el crudo por encima de este precio (0 = sin límite)
@@ -117,10 +120,13 @@
     ['ciudadSede', 'Ciudad de la sede (para la ruta de vuelta a casa)', 'text'],
     ['dormirBajoPct', 'Antes de cargar, mandar a dormir a los camioneros por debajo de (%; 0 = no)', 'number'],
     ['viajesDesdeAlmacen', 'Almacén: coger el mejor viaje para las ciudades con camiones libres sin ir a Viajes', 'check'],
+    ['contarLlegando', 'Almacén: al coger viajes, contar también los camiones que aún vienen de camino (coge antes, más riesgo)', 'check'],
     ['vueltaEscalonada', 'Almacén escalonado: cada carga avanza en cuanto puede (conducir nada más cargar), sin ir por bloques', 'check'],
     ['elegirViajeSolo', 'Viajes: al llenarse una ciudad, marcar solo el mejor viaje de la siguiente ciudad con hueco', 'check'],
     ['modoLista', 'Vuelta desde el Almacén: el Espacio hace la acción de la siguiente carga sin abrirla', 'check'],
-    ['repostarAntesDeDescargar', 'Antes de empezar a descargar, si hay camiones por repostar, ir primero a la Estación de servicio', 'check'],
+    ['repostarAntesDeDescargar', 'Sin modo lista: antes de empezar a descargar, si hay camiones por repostar, ir primero a la Estación de servicio', 'check'],
+    ['repostarAlTerminar', 'Modo lista: al terminar cada carga, repostar ese camión (corporación) si va bajo', 'check'],
+    ['repostarBajoPct', '… si lleva menos de este % del depósito', 'number'],
     ['transporteCombustible', 'Velocidad al transportar combustible de refinería a estación', 'select', ['inmediata', 'rapida', 'defecto']],
     ['refineriaOtroPais', 'Refinerías: incluir llevarlo a otro país si su estación está llena (+2.700 €)', 'check'],
     ['crudoMaxEurL', 'Rellenar refinerías: precio máximo del crudo en €/L (0 = sin límite)', 'number'],
@@ -454,6 +460,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.88': 'Coger viajes desde el Almacén, rehecho: todo se lee al momento (antes el garaje venía de una caché de 45 s y un camión que ya había salido seguía contando en su ciudad); los que vienen de camino ya no cuentan (ajuste para volver a contarlos); tope global de cargas = camiones; y justo antes de aceptar se relee el Almacén. Nuevo: P o el botón «⏸ Pausar coger viajes» para acabar sin cargas. Repostaje: en el modo lista ya no te manda a la Estación antes de descargar (se pisaba con el resto); cada camión se reposta al terminar su carga si lleva menos del 60 %.',
     '0.87': 'Revisión general: código ordenado por bloques con índice; todas las llamadas al juego van por una sola fila con el mismo ritmo (antes había tres copias); el neto previsto de Viajes cede el paso a tus pulsaciones; tras «terminar» el hueco para coger viajes se recalcula agrupado (cada 8 s como mucho); comentarios de ajustes corregidos.',
     '0.86': 'Coger viajes desde el Almacén: ya no coge de más. Contaba con la lista de la página (sin las aceptadas por detrás) y con camiones sin remolque de tu tipo; ahora lee las aceptadas al momento y el hueco es el menor entre camiones libres y remolques de tu tipo libres.',
     '0.85': 'Neumáticos desde el Almacén: «Objeto comprado» cuenta siempre como compra hecha; compra y monta en la misma pulsación.',
@@ -2150,37 +2157,88 @@
     let ocupado = false, actual = null, espera = null;
     // Arreglos pendientes (un Espacio cada uno): repostar, neumáticos, dormir al camionero de una carga bloqueada
     const porArreglar = [];
-    // Hueco por ciudad para coger viajes desde aquí
+    // Hueco real por ciudad para coger viajes, sin cachés (todo leído al momento: garaje, camioneros, remolques y,
+    // lo último, el Almacén). Un camión cuenta en una ciudad si el garaje lo ve aparcado allí y no tiene una carga
+    // que sale de allí (cargando/cargado); los que llegan con carga cuentan cuando ya han llegado, no antes
+    // (salvo el ajuste «contar los que vienen de camino»). Además hay un tope global: camiones totales menos los
+    // que llevan carga menos todas las aceptadas, para que nunca se acepten más cargas que camiones existen.
     let cupos = {};
-    // Hueco real por ciudad: camiones libres (con camionero) Y remolques de tu tipo libres, menos lo ya aceptado.
-    // Las aceptadas se leen del Almacén al momento (la lista de esta página no tiene las cogidas por detrás).
+    let capacidad = {};      // por ciudad: { max, tipo: {tipo: n}, idsFuera: Set } en la última lectura completa
+    let presupuesto = 0;     // tope global de viajes que aún se pueden coger
+    let totalCamiones = 0;
+    let cuposLeidos = 0;
+    const pausadoCoger = () => store.get('cogerPausado', false);
+    const OCUPAN = ['Cargando', 'Cargado', 'Conduciendo'];
+    const LLEGADAS = ['Llegado', 'Descargando', 'Descargado'];
+    const contarPor = (lista, campo) => { const o = {}; lista.forEach((c) => { if (c[campo]) o[c[campo]] = (o[c[campo]] || 0) + 1; }); return o; };
     const leerCupos = async () => {
-      if (!CFG.viajesDesdeAlmacen) return;
+      if (!CFG.viajesDesdeAlmacen || pausadoCoger()) { cupos = {}; presupuesto = 0; return; }
       try {
-        const flota = await datosFlota();
-        const cargasYa = leerCargas(await cargarDoc('index.php?a=warehouse'));
-        const b = balancePorCiudad({ ...flota, cargas: cargasYa });
-        const tipo = CFG.remolque;
-        const remParados = await remolquesLibres(tipo);
-        // Remolques de tu tipo por ciudad: aparcados libres, menos los que salen (cargando/cargado, el garaje aún
-        // los ve aquí), más los que llegan con su carga; menos las aceptadas de ese tipo que salen de allí
-        const cuenta = (estados, campo) => { const o = {}; cargasYa.filter((c) => c.tipo === tipo && estados.includes(c.estado) && c[campo]).forEach((c) => { o[c[campo]] = (o[c[campo]] || 0) + 1; }); return o; };
-        const saliendo = cuenta(['Cargando', 'Cargado'], 'origen');
-        const llegan = cuenta(['Cargando', 'Cargado', 'Conduciendo'], 'destino');
-        const aceptTipo = cuenta(['Aceptado'], 'origen');
-        const remEnCiudad = (x) => Math.max(0, (remParados[x] || 0) - (saliendo[x] || 0)) + (llegan[x] || 0);
-        cupos = Object.fromEntries(Object.keys(b).map((x) => {
-          const camiones = cupoCiudad(b, x);
-          const remolques = remEnCiudad(x) - (aceptTipo[x] || 0);
-          return [x, Math.min(camiones, remolques)];
-        }).filter(([, n]) => n > 0));
-      } catch (e) { console.error('[LTH]', e); cupos = {}; }
+        const { camiones, personal } = await datosFlota(true);
+        const remolques = await remolquesFlota(true);
+        const ya = leerCargas(await cargarDoc('index.php?a=warehouse'));
+        const conVehiculo = ya.filter((c) => OCUPAN.includes(c.estado));
+        const aceptadas = ya.filter((c) => c.estado === 'Aceptado');
+        totalCamiones = camiones.length;
+        presupuesto = totalCamiones - conVehiculo.length - aceptadas.length;
+        const aparcado = (x) => x.loc && x.loc !== 'En camino';
+        const saliendo = contarPor(ya.filter((c) => ['Cargando', 'Cargado'].includes(c.estado)), 'origen');
+        const llegados = contarPor(ya.filter((c) => LLEGADAS.includes(c.estado)), 'destino');
+        const vienen = CFG.contarLlegando ? contarPor(ya.filter((c) => c.estado === 'Conduciendo'), 'destino') : {};
+        const camAqui = contarPor(camiones.filter(aparcado), 'loc');
+        // Camioneros: parados o durmiendo (vuelven en un minuto), más los de las cargas ya llegadas (quedan libres allí)
+        const chofer = contarPor(personal.filter((e) => e.rol === 'Camionero' && ['Nada', 'Durmiendo'].includes(e.acc)), 'loc');
+        const ciudades = new Set([...Object.keys(camAqui), ...Object.keys(vienen)]);
+        capacidad = {};
+        cupos = {};
+        ciudades.forEach((x) => {
+          const sal = (c) => c.origen === x && ['Cargando', 'Cargado'].includes(c.estado);
+          const camionesX = Math.max(0, (camAqui[x] || 0) - (saliendo[x] || 0)) + (vienen[x] || 0);
+          const chofX = (chofer[x] || 0) + (llegados[x] || 0) + (vienen[x] || 0);
+          // Remolques por tipo, con la misma regla que los camiones
+          const tipo = {};
+          remolques.filter((r) => aparcado(r) && r.loc === x).forEach((r) => { tipo[r.tipo] = (tipo[r.tipo] || 0) + 1; });
+          ya.filter(sal).forEach((c) => { if (c.tipo) tipo[c.tipo] = (tipo[c.tipo] || 0) - 1; });
+          if (CFG.contarLlegando) ya.filter((c) => c.estado === 'Conduciendo' && c.destino === x && c.tipo).forEach((c) => { tipo[c.tipo] = (tipo[c.tipo] || 0) + 1; });
+          aceptadas.filter((c) => c.origen === x && c.tipo).forEach((c) => { tipo[c.tipo] = (tipo[c.tipo] || 0) - 1; });
+          const max = Math.min(camionesX, chofX);
+          // Las cargas de esta ciudad que ya tenían vehículo al leer: las que salgan después restan
+          const idsFuera = new Set(ya.filter((c) => c.origen === x && c.estado !== 'Aceptado').map((c) => c.n));
+          capacidad[x] = { max, tipo, idsFuera, acept: contarPor(aceptadas.filter((c) => c.origen === x), 'tipo') };
+          const n = Math.min(max - aceptadas.filter((c) => c.origen === x).length, Math.max(0, tipo[CFG.remolque] || 0));
+          if (n > 0) cupos[x] = n;
+        });
+        // El tope global manda sobre la suma de las ciudades
+        if (presupuesto <= 0) cupos = {};
+        cuposLeidos = Date.now();
+        console.debug('[LTH] hueco para coger viajes', { cupos, presupuesto, totalCamiones, capacidad });
+      } catch (e) { console.error('[LTH]', e); cupos = {}; presupuesto = 0; }
     };
-    // Tras «terminar» se recalcula el hueco, pero agrupado: como mucho una vez cada 8 s
+    // Justo antes de aceptar: una lectura del Almacén para ver lo que ha cambiado desde la lectura completa
+    // (cargas aceptadas en otra pestaña o en Viajes, camiones que han salido de la ciudad). Solo resta, nunca suma.
+    const huecoAhora = async (ciudad, tipoViaje) => {
+      const cap = capacidad[ciudad];
+      if (!cap) return { n: 0, txt: 'sin datos de la ciudad' };
+      const ya = leerCargas(await cargarDoc('index.php?a=warehouse'));
+      const aceptadas = ya.filter((c) => c.estado === 'Aceptado');
+      const global = totalCamiones - ya.filter((c) => OCUPAN.includes(c.estado)).length - aceptadas.length;
+      if (global <= 0) return { n: 0, txt: `ya hay tantas cargas como camiones (${totalCamiones})` };
+      const deAqui = aceptadas.filter((c) => c.origen === ciudad);
+      const salidas = ya.filter((c) => c.origen === ciudad && c.estado !== 'Aceptado' && !cap.idsFuera.has(c.n));
+      const camionesLibres = cap.max - deAqui.length - salidas.length;
+      const t = tipoViaje || CFG.remolque;
+      // cap.tipo ya tenía restadas las aceptadas de entonces: se devuelven y se restan las de ahora y las salidas
+      const rem = (cap.tipo[t] || 0) + (cap.acept[t] || 0) - salidas.filter((c) => c.tipo === t).length - deAqui.filter((c) => c.tipo === t).length;
+      const n = Math.min(camionesLibres, rem, global);
+      return { n, txt: n > 0 ? '' : camionesLibres <= 0 ? `sin camión libre en ${ciudad}` : rem <= 0 ? `sin remolque ${t} libre en ${ciudad}` : 'sin hueco' };
+    };
+    // Tras llegar camiones (una carga pasa de «conduciendo» a «llegado») se vuelve a leer todo, agrupado:
+    // como mucho una lectura completa cada 45 s
     let cuposProgramado = null;
     const leerCuposPronto = () => {
-      if (cuposProgramado) return;
-      cuposProgramado = setTimeout(async () => { await leerCupos(); cuposProgramado = null; if (!ocupado && (!sig || sig.esperando || sig.reintentar)) sig = elegir(); }, 8000);
+      if (cuposProgramado || pausadoCoger() || !CFG.viajesDesdeAlmacen) return;
+      const ms = Math.max(5000, 45000 - (Date.now() - cuposLeidos));
+      cuposProgramado = setTimeout(async () => { await leerCupos(); cuposProgramado = null; if (!ocupado && (!sig || sig.esperando || sig.reintentar)) sig = elegir(); }, ms);
     };
     let aceptadosAqui = 0;
     const marcar = (c, txt, color) => {
@@ -2206,7 +2264,10 @@
         cargas.forEach((c) => {
           const x = nuevas[c.n];
           if (!x) { c.estado = 'Terminado'; c.listoEn = null; return; }
-          if (x.estado !== c.estado) { c.estado = x.estado; marcar(c, `ahora: ${x.estado.toLowerCase()}`, ''); }
+          if (x.estado !== c.estado) {
+            if (c.estado === 'Conduciendo') leerCuposPronto(); // ha llegado un camión: puede haber hueco nuevo
+            c.estado = x.estado; marcar(c, `ahora: ${x.estado.toLowerCase()}`, '');
+          }
           const sg = segRow(x);
           c.listoEn = PASA_A[c.estado] ? (sg !== null ? Date.now() + sg * 1000 + 1500 : Date.now() + 10000) : null;
         });
@@ -2281,6 +2342,7 @@
           return null;
         }
         info.innerHTML = '<span class="lth-ok">Nada pendiente ✓</span> · la lista se pone al día sola' +
+          (pausadoCoger() && CFG.viajesDesdeAlmacen ? '<br>⏸ Coger viajes en pausa (P para reanudar)' : '') +
           (malas ? `<br><span class="lth-mal">${malas} sin hacer (en rojo)</span>` : '') + '<br><b>Espacio</b>: recargar ya';
         if (Date.now() - store.get('recargaVacia', 0) > 60 * 1000) {
           store.set('recargaVacia', Date.now());
@@ -2345,13 +2407,10 @@
       if (cansados.length && tocaMirar(sig)) pintarDormir();
     };
     mirarCansancio();
-    // Antes de empezar a descargar, repostar (igual que al abrir las cargas)
-    let repostarUrl = null;
-    if (sig?.c && !sig.esperando) repostarAntes(sig.c, null).then((r) => {
-      if (!r) return;
-      repostarUrl = r.url;
-      info.innerHTML = `<b>Espacio</b>: ${r.txt}<br><span class="lth-dim">Después vuelves aquí a descargar · O abrir la carga · S saltar el repostaje</span>`;
-    });
+    // En el modo lista ya no se va a la Estación de servicio antes de descargar: cada camión se reposta al terminar
+    // su carga (y, si aun así no le llega, al ir a conducir). Antes las dos cosas se pisaban: el aviso de ir a
+    // repostar se quedaba guardado y un Espacio que el panel decía «terminar» o «coger viaje» te llevaba a la Estación.
+
     async function hacer(c) {
       const fase = c.estado;
       const tok = await tokenJuego(null);
@@ -2412,9 +2471,25 @@
       }
       const php = fase === 'Aceptado' ? 'freight_loading' : ACCION_LISTA[fase]?.php;
       if (!php) return { ok: false, txt: 'no sé qué hacer en este estado' };
-      if (!tok) await tokenJuego(await cargarDoc(`index.php?a=freight&n=${c.n}`));
+      // Al terminar: se mira el depósito del camión (que ya queda libre) para repostarlo justo después
+      let depTerminar = null;
+      if (fase === 'Descargado' && CFG.repostarAlTerminar) {
+        try {
+          const doc = await cargarDoc(`index.php?a=freight&n=${c.n}`);
+          await tokenJuego(doc);
+          depTerminar = { cam: camionDeCarga(doc), comb: combustibleDeCarga(doc) };
+        } catch (e) { console.error('[LTH]', e); }
+      } else if (!tok) await tokenJuego(await cargarDoc(`index.php?a=freight&n=${c.n}`));
       const html = await llamarJuego(php, { f: c.n, token: store.get('tokenJuego', '') });
       apuntarRespuesta(php, html);
+      if (depTerminar && !respuestaMala(html)) {
+        const { cam, comb } = depTerminar;
+        if (cam.t && comb && !comb.repostando && comb.lleva < comb.cabe * CFG.repostarBajoPct / 100) {
+          const rr = await repostarCamion(cam.t);
+          extra = rr.ok ? ` · ⛽ repostando (llevaba ${fmt(comb.lleva)}/${fmt(comb.cabe)} L)` : ` · ⛽ no pude repostar: ${rr.txt || '?'}`;
+          cartel(rr.ok ? `⛽ #${c.numero} terminada y repostando ✓` : `✗ #${c.numero} terminada, pero no pude repostar: ${rr.txt || '?'}`, rr.ok ? COLOR_EXTRA.ok : COLOR_EXTRA.mal, rr.ok ? 2000 : 4000);
+        }
+      }
       // Neumáticos gastados: no puede salir. Se apunta el camión para cambiárselos (en Garaje o desde aquí)
       if (respuestaMala(html) && /neum/i.test(textoRespuesta(html))) {
         try {
@@ -2459,7 +2534,6 @@
         else { info.innerHTML = `😴 Todos a dormir ✓ · despiertan en ~${despiertanEn()} s<br><span class="lth-dim">Mientras, sigue con Espacio (las aceptadas esperan a que despierten)</span>`; setTimeout(() => { sig = elegir(); }, 2500); }
         return;
       }
-      if (repostarUrl) { store.set('repostarParaDescargar', Date.now()); location.href = repostarUrl; return; }
       if (sig?.arreglo) {
         const a = porArreglar.shift();
         ocupado = true;
@@ -2491,13 +2565,25 @@
         if (!sig.viaje) return; // aún buscando
         const { coger: ciudad, viaje: v } = sig;
         ocupado = true;
-        cartel(`🚚 Cogiendo viaje ${v.salida} → ${v.destino}…`, COLOR_EXTRA.coger, 0);
+        cartel(`🚚 Comprobando hueco en ${ciudad}…`, COLOR_EXTRA.coger, 0);
         try {
+          const h = await huecoAhora(ciudad, v.tipo);
+          if (h.n <= 0) {
+            delete cupos[ciudad];
+            info.innerHTML = `<span class="lth-dim">No cojo en ${ciudad}: ${h.txt}</span>`;
+            cartel(`✋ No cojo viaje en ${ciudad}: ${h.txt}`, COLOR_EXTRA.mal, 3000);
+            ocupado = false;
+            sig = elegir();
+            return;
+          }
+          cupos[ciudad] = h.n;
+          cartel(`🚚 Cogiendo viaje ${v.salida} → ${v.destino}…`, COLOR_EXTRA.coger, 0);
           const r = await aceptarViaje(v.id);
           if (r.ok) {
             aceptadosAqui++;
             cupos[ciudad] = (cupos[ciudad] || 1) - 1;
             if (cupos[ciudad] <= 0) delete cupos[ciudad];
+            if (--presupuesto <= 0) cupos = {};
             store.set('faseRonda', 'Aceptado');
             info.innerHTML = `✅ Aceptado ${v.salida} → ${v.destino} (${aceptadosAqui} en esta tanda)`;
             cartel(`🚚 Viaje cogido: ${v.salida} → ${v.destino} ✓ · ${aceptadosAqui} en esta tanda`, COLOR_EXTRA.ok);
@@ -2532,7 +2618,6 @@
           if (fase === 'Descargado') {
             // Camión libre: hueco para coger viaje y, si su camionero está cansado, a dormir ya (antes de que bloquee)
             store.set('flota.cache', null);
-            leerCuposPronto();
             if (CFG.dormirBajoPct) camionerosCansados(true).then((l) => {
               const aqui = l.filter((x) => normCiudad(x.loc) === normCiudad(c.destino) && !cansados.some((y) => y.e === x.e));
               if (aqui.length) { cansados.push(...aqui); if (!ocupado) pintarDormir(); }
@@ -2561,9 +2646,6 @@
       ocupado = false;
       sig = elegir();
       mirarCansancio();
-      if (sig?.c && !sig.esperando && sig.c.estado === 'Llegado') {
-        repostarAntes(sig.c, faseRonda()).then((r) => { if (r) { repostarUrl = r.url; info.innerHTML = `<b>Espacio</b>: ${r.txt}`; } });
-      }
     }
     // Buscar cansados a mano (botón o Z): luego cada Espacio duerme a uno
     const buscarCansados = async () => {
@@ -2574,6 +2656,30 @@
       else { info.innerHTML = `😴 Ningún camionero parado por debajo del ${CFG.dormirBajoPct} %`; setTimeout(() => { sig = elegir(); }, 2500); }
     };
     boton('😴 Dormir camioneros cansados (Z)', buscarCansados).classList.add('lth-sec');
+    // Pausa de coger viajes (P): para acabar la noche sin cargas. Se recuerda entre páginas y recargas
+    const bPausa = boton('', () => alternarPausa());
+    bPausa.classList.add('lth-sec');
+    const pintarPausa = () => {
+      const p = pausadoCoger();
+      bPausa.textContent = p ? '▶ Reanudar coger viajes (P)' : '⏸ Pausar coger viajes (P)';
+      bPausa.style.background = p ? '#dc2626' : '';
+      bPausa.style.color = p ? '#fff' : '';
+      bPausa.style.display = CFG.viajesDesdeAlmacen ? '' : 'none';
+    };
+    const alternarPausa = async () => {
+      const p = !pausadoCoger();
+      store.set('cogerPausado', p);
+      pintarPausa();
+      if (p) {
+        cupos = {}; presupuesto = 0; clearTimeout(cuposProgramado); cuposProgramado = null;
+        cartel('⏸ Coger viajes en pausa: solo se terminan las cargas que ya tienes', COLOR_EXTRA.mal, 3500);
+      } else {
+        cartel('▶ Coger viajes reanudado: mirando huecos…', COLOR_EXTRA.coger, 2500);
+        await leerCupos();
+      }
+      if (!ocupado) sig = elegir();
+    };
+    pintarPausa();
     document.addEventListener('keydown', (e) => {
       if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
       const k = e.key.toLowerCase();
@@ -2584,7 +2690,7 @@
       else if (k === 's' && sig?.coger) { delete cupos[sig.coger]; sig = elegir(); }
       else if (k === 's' && cansados.length) { cansados = []; sig = elegir(); }
       else if (k === 'z') buscarCansados();
-      else if (k === 's' && repostarUrl) { repostarUrl = null; sig = elegir(); }
+      else if (k === 'p' && CFG.viajesDesdeAlmacen) alternarPausa();
       else if (k === 's' && sig?.c && !sig.esperando) { saltadasAqui.add(sig.c.n); marcar(sig.c, 'saltada', ''); actual = sig.c.n; sig = elegir(); }
       else return;
       e.preventDefault();
