@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.90
+// @version      0.91
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -460,6 +460,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.91': 'Repostar al terminar, arreglado: la ficha de una carga ya llegada no enseña el camión ni su depósito, así que nunca repostaba. Ahora el camión y su combustible se apuntan al mandarla a conducir (o al abrir su ficha) y al terminar se reposta si lo que le queda está por debajo del % de Ajustes.',
     '0.90': 'Pausa de coger viajes, a prueba de carreras: si pausabas mientras el script buscaba el mejor viaje o leía los huecos, al terminar esa búsqueda volvía a ofrecer (y coger) el viaje. Ahora la pausa se mira en cada paso y justo antes de aceptar.',
     '0.89': 'Neumáticos desde el Almacén: al arreglar una carga bloqueada por neumáticos, se montan y se manda a conducir en la misma pulsación (antes se ponía en verde sin haber salido y la lista volvía a ella más tarde para mandarla). Repostando o durmiendo se queda en azul hasta que sale. Ya no se apunta dos veces el mismo arreglo.',
     '0.88': 'Coger viajes desde el Almacén, rehecho: todo se lee al momento (antes el garaje venía de una caché de 45 s y un camión que ya había salido seguía contando en su ciudad); los que vienen de camino ya no cuentan (ajuste para volver a contarlos); tope global de cargas = camiones; y justo antes de aceptar se relee el Almacén. Nuevo: P o el botón «⏸ Pausar coger viajes» para acabar sin cargas. Repostaje: en el modo lista ya no te manda a la Estación antes de descargar (se pisaba con el resto); cada camión se reposta al terminar su carga si lleva menos del 60 %.',
@@ -1963,6 +1964,14 @@
     const repostando = /Repostando/.test(t.slice(t.indexOf('Combustible:'), t.indexOf('Combustible:') + 300));
     return { lleva: repostando ? num(dep[2]) : num(dep[1]), cabe: num(dep[2]), gasto, repostando };
   }
+  // Camión de cada carga, apuntado al mandarla a conducir: al llegar, la ficha de la carga ya no lo enseña
+  function apuntarCamion(n, t) {
+    if (!t) return;
+    const todo = store.get('camionCarga', {});
+    Object.keys(todo).forEach((k) => { if (Date.now() - todo[k].tm > 2 * 86400000) delete todo[k]; });
+    todo[n] = { t, tm: Date.now() };
+    store.set('camionCarga', todo);
+  }
   function apuntarCombustible(n, c) {
     if (!c) return;
     const todo = store.get('combustibleCarga', {});
@@ -2476,16 +2485,19 @@
       // Antes de conducir: el camión tiene que llevar combustible para todo el viaje. Si se queda tirado hay que
       // repostar en carretera (a 2 €/L). Se usa lo apuntado al asignar; si no llega o no se sabe, se relee la carga.
       if (fase === 'Cargado') {
+        // Se lee la carga (una lectura): combustible al momento y qué camión lleva (para repostarlo al terminar)
         let comb = store.get('combustibleCarga', {})[c.n];
-        if (!comb || comb.lleva < comb.gasto) {
+        let cam = { t: store.get('camionCarga', {})[c.n]?.t || null };
+        if (!comb || comb.lleva < comb.gasto || !cam.t) {
           const doc = await cargarDoc(`index.php?a=freight&n=${c.n}`);
           await tokenJuego(doc);
           comb = combustibleDeCarga(doc);
           apuntarCombustible(c.n, comb);
+          cam = camionDeCarga(doc);
+          apuntarCamion(c.n, cam.t);
         }
         if (comb && comb.lleva < comb.gasto) {
           // Se reposta aquí mismo (combustible de la corporación) en esta pulsación; sale cuando acabe
-          const cam = camionDeCarga(await cargarDoc(`index.php?a=freight&n=${c.n}`));
           if (cam.t) {
             cartel(`⛽ No le llega el combustible a #${c.numero}: repostando…`, COLOR_EXTRA.comb, 0);
             const rr = await repostarCamion(cam.t);
@@ -2498,23 +2510,23 @@
       }
       const php = fase === 'Aceptado' ? 'freight_loading' : ACCION_LISTA[fase]?.php;
       if (!php) return { ok: false, txt: 'no sé qué hacer en este estado' };
-      // Al terminar: se mira el depósito del camión (que ya queda libre) para repostarlo justo después
-      let depTerminar = null;
-      if (fase === 'Descargado' && CFG.repostarAlTerminar) {
-        try {
-          const doc = await cargarDoc(`index.php?a=freight&n=${c.n}`);
-          await tokenJuego(doc);
-          depTerminar = { cam: camionDeCarga(doc), comb: combustibleDeCarga(doc) };
-        } catch (e) { console.error('[LTH]', e); }
-      } else if (!tok) await tokenJuego(await cargarDoc(`index.php?a=freight&n=${c.n}`));
+      if (!tok) await tokenJuego(await cargarDoc(`index.php?a=freight&n=${c.n}`));
       const html = await llamarJuego(php, { f: c.n, token: store.get('tokenJuego', '') });
       apuntarRespuesta(php, html);
-      if (depTerminar && !respuestaMala(html)) {
-        const { cam, comb } = depTerminar;
-        if (cam.t && comb && !comb.repostando && comb.lleva < comb.cabe * CFG.repostarBajoPct / 100) {
-          const rr = await repostarCamion(cam.t);
-          extra = rr.ok ? ` · ⛽ repostando (llevaba ${fmt(comb.lleva)}/${fmt(comb.cabe)} L)` : ` · ⛽ no pude repostar: ${rr.txt || '?'}`;
-          cartel(rr.ok ? `⛽ #${c.numero} terminada y repostando ✓` : `✗ #${c.numero} terminada, pero no pude repostar: ${rr.txt || '?'}`, rr.ok ? COLOR_EXTRA.ok : COLOR_EXTRA.mal, rr.ok ? 2000 : 4000);
+      // Al terminar, el camión queda libre en el destino: se reposta ya si va bajo. La ficha de una carga llegada
+      // no enseña ni el camión ni el depósito, así que se usa lo apuntado al mandarla a conducir: lo que llevaba
+      // menos lo que gasta el viaje. Si no se sabe cuánto lleva, se reposta igual.
+      if (fase === 'Descargado' && CFG.repostarAlTerminar && !respuestaMala(html)) {
+        const t = store.get('camionCarga', {})[c.n]?.t;
+        const comb = store.get('combustibleCarga', {})[c.n];
+        const queda = comb ? comb.lleva - comb.gasto : NaN;
+        const bajo = !comb || !isFinite(queda) || queda < comb.cabe * CFG.repostarBajoPct / 100;
+        if (!t) extra = ' · ⛽ no sé qué camión era (salió antes de esta versión): no repostado';
+        else if (bajo) {
+          const rr = await repostarCamion(t);
+          const cuanto = comb && isFinite(queda) ? ` (le quedan ~${fmt(Math.max(0, queda))}/${fmt(comb.cabe)} L)` : '';
+          extra = rr.ok ? ` · ⛽ repostando${cuanto}` : ` · ⛽ no pude repostar: ${rr.txt || '?'}`;
+          cartel(rr.ok ? `⛽ #${c.numero} terminada y repostando${cuanto} ✓` : `✗ #${c.numero} terminada, pero no pude repostar: ${rr.txt || '?'}`, rr.ok ? COLOR_EXTRA.ok : COLOR_EXTRA.mal, rr.ok ? 2000 : 4000);
         }
       }
       // Neumáticos gastados: no puede salir. Se apunta el camión para cambiárselos (en Garaje o desde aquí)
@@ -2937,6 +2949,7 @@
     const llevaL = deposito ? num(deposito[1]) : NaN;
     const sinCombustible = (fase === 'Aceptado' || fase === 'Cargado') && isFinite(llevaL) && isFinite(gasto) && llevaL < gasto;
     apuntarCombustible(actual, combustibleDeCarga(document));
+    apuntarCamion(actual, camionDeCarga(document).t); // para repostarlo al terminar desde el Almacén
     let avisadoCombustible = false;
     if (isFinite(llevaL) && isFinite(gasto) && (fase === 'Aceptado' || fase === 'Cargado')) {
       nota(sinCombustible
