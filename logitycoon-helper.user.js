@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.93
+// @version      0.94
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -460,6 +460,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.94': 'Rutas con N camiones: nunca se piden más viajes que camiones con remolque libres en la ciudad de salida (antes pedías 9, había 6 y te hacía coger 9). Si faltan, el panel lo dice y un botón añade los que faltan desde la siguiente ciudad más cercana, con su propia cuenta por tramo. Los camiones que aún vienen de camino ya no cuentan como libres para salir.',
     '0.93': 'Menos lecturas: el token ya no se lee en cada carga de página, solo cuando el juego lo rechaza (una vez por sesión). Repostar al terminar no añade lecturas: el camión se apunta con las que ya se hacían al asignar o al comprobar el combustible, y se borra al terminar la carga.',
     '0.92': 'Acciones desde el Almacén con «¡Solicitud no válida!»: era el token de la sesión guardado de la vez anterior; al volver a entrar en el juego cambia. Ahora, si el juego lo rechaza, se renueva solo (una lectura por sesión) y se repite la acción. Repostar al terminar sin lecturas de más: el camión se apunta con las lecturas que ya se hacían al asignar o al mirar el combustible, y se olvida al terminar.',
     '0.91': 'Repostar al terminar, arreglado: la ficha de una carga ya llegada no enseña el camión ni su depósito, así que nunca repostaba. Ahora el camión y su combustible se apuntan al mandarla a conducir (o al abrir su ficha) y al terminar se reposta si lo que le queda está por debajo del % de Ajustes.',
@@ -1475,13 +1476,20 @@
   }
   // De qué ciudad sacar los camiones para llevarlos a «destino»: las más cercanas con camiones libres;
   // de las 3 mejores se calcula la ruta y se queda la de menos tramos (a igualdad, menos km)
-  async function mejorOrigen(destino, tipo, necesarios, aviso) {
-    const b = balancePorCiudad(await datosFlota());
+  // Camiones libres por ciudad para salir de ruta: aparcados (no los que vienen de camino), menos las cargas ya
+  // aceptadas allí, y como mucho los remolques libres del tipo
+  async function libresParaRuta(tipo, forzar = false) {
+    const b = balancePorCiudad(await datosFlota(forzar));
+    const rem = {};
+    (await remolquesFlota(forzar)).filter((r) => r.tipo === tipo && r.loc && r.loc !== 'En camino' && r.acc === 'Nada').forEach((r) => { rem[r.loc] = (rem[r.loc] || 0) + 1; });
+    return Object.fromEntries(Object.entries(b).map(([x, v]) => [x, Math.min(v.aqui - v.aceptadas, rem[x] || 0)]).filter(([, n]) => n > 0));
+  }
+  async function mejorOrigen(destino, tipo, necesarios, aviso, { forzar = false, excluir = [] } = {}) {
     // Hace falta camión Y remolque del tipo: en cada ciudad cuenta el menor de los dos
-    aviso(`buscando remolques ${tipo}…`);
-    const rem = await remolquesLibres(tipo);
-    const libres = Object.entries(b).map(([x, v]) => [x, Math.min(v.aqui + v.llegan - v.aceptadas, rem[x] || 0)]).filter(([, n]) => n > 0);
-    if (!libres.length) return { error: `No tienes camiones con remolque ${tipo} libres (remolques ${tipo}: ${Object.entries(rem).map(([c, n]) => `${c} ${n}`).join(', ') || 'ninguno aparcado'})` };
+    aviso(`buscando camiones y remolques ${tipo}…`);
+    const porCiudad = await libresParaRuta(tipo, forzar);
+    const libres = Object.entries(porCiudad).filter(([x]) => !excluir.some((y) => normCiudad(y) === normCiudad(x)));
+    if (!libres.length) return { error: `No tienes ${excluir.length ? 'más ' : ''}camiones con remolque ${tipo} libres${excluir.length ? ` fuera de ${excluir.join(', ')}` : ''}` };
     aviso(`midiendo distancias desde ${destino}…`);
     const dist = await distanciasDesde(destino);
     const km = (x) => (normCiudad(x) === normCiudad(destino) ? 0 : dist[normCiudad(x)] ?? 5000);
@@ -1500,8 +1508,11 @@
   // El plan se guarda; cada vez que entras en Viajes se marca el tramo que toca (Enter acepta) hasta completar
   // los camiones pedidos en ese tramo.
   const tramoClave = (t) => `${normCiudad(t.salida)}>${normCiudad(t.destino)}`;
+  // Cuántos viajes hay que aceptar en cada tramo: con varias ciudades de salida, cada grupo suma en sus tramos
+  const objetivoTramo = (p, t) => p.objetivo?.[tramoClave(t)] ?? p.camiones;
+  const tramoPendiente = (p, t) => !p.camiones || (p.aceptados?.[tramoClave(t)] || 0) < objetivoTramo(p, t);
   const filaDeTramo = (todas, p) => {
-    const pendientes = p.tramos.filter((t) => !p.camiones || (p.aceptados?.[tramoClave(t)] || 0) < p.camiones);
+    const pendientes = p.tramos.filter((t) => tramoPendiente(p, t));
     return todas.find((y) => (!p.tipo || y.f.tipo === p.tipo) && pendientes.some((t) => tramoClave(t) === tramoClave({ salida: y.f.salida, destino: y.f.destino })));
   };
   function panelVolverCasa(todas) {
@@ -1521,10 +1532,11 @@
       if (!p) return '';
       const fil = filaDeTramo(todas, p);
       const min = (t) => (CFG.minutosFijos * CFG.factorAcciones + t.km * CFG.minutosPorKm * CFG.factorConduccion);
-      const hecho = (t) => p.camiones ? ` · <b>${p.aceptados?.[tramoClave(t)] || 0}/${p.camiones}</b>` : '';
+      const hecho = (t) => p.camiones ? ` · <b>${p.aceptados?.[tramoClave(t)] || 0}/${objetivoTramo(p, t)}</b>` : '';
       return `<br>${p.tramos.map((t, i) => `${i + 1}) <b>${t.salida} → ${t.destino}</b> · ${fmt(t.km)} km · ${fmt(netoViaje(t.pago, t.km))} € · ~${Math.ceil(min(t))} min${hecho(t)}`).join('<br>')}` +
         (p.tipo && p.tipo !== tipoFlota ? `<br><span class="lth-mal">Viajes de tipo ${p.tipo}: necesitas remolques ${p.tipo} libres donde empieza la ruta (${p.origen})</span>` : '') +
-        `<br><span class="lth-dim">Total ${fmt(p.tramos.reduce((a, t) => a + netoViaje(t.pago, t.km), 0))} € por camión${p.camiones ? ` · ${p.camiones} camión(es)` : ''}</span>` +
+        `<br><span class="lth-dim">${(p.origenes || []).length > 1 ? '' : `Total ${fmt(p.tramos.reduce((a, t) => a + netoViaje(t.pago, t.km), 0))} € por camión`}${p.camiones ? ` · ${p.camiones} camión(es)` : ''}</span>` +
+        (p.faltan > 0 ? `<br><span class="lth-mal">Pediste ${p.pedidos}: en ${p.origenes.join(', ')} solo había ${p.camiones} con remolque libre. Faltan ${p.faltan}</span>` : '') +
         (fil ? '<br><span class="lth-ok">Tramo disponible aquí: marcado (Enter acepta)</span>' : '');
     };
     caja.innerHTML = `${plan?.destino ? '📍' : '🏠'} <b>${plan?.destino ? `Ruta a ${plan.destino}` : `Volver a ${CFG.ciudadSede}`}</b>` +
@@ -1537,19 +1549,45 @@
       caja.appendChild(b);
       return b;
     };
+    // opciones.sumar: añadir un grupo más (los que faltan, desde otra ciudad) al plan que ya hay
     const calcular = async (b, dest, opciones = {}) => {
       let desde = opciones.origen || origen || CFG.ciudadSede;
       const tipo = opciones.tipo || tipoFlota;
       b.disabled = true;
       const aviso = (t) => { b.textContent = `${opciones.destino ? '📍' : '🏠'} ${t}`; };
-      let r;
+      const previo = opciones.sumar ? store.get('planCasa', null) : null;
+      const yaUsados = previo?.origenes || [];
+      let r, libres = Infinity;
       if (opciones.auto) {
         // Elegir la ciudad de salida: la más cercana con camiones libres y la ruta con menos tramos
-        const m = await mejorOrigen(dest, tipo, opciones.camiones || 1, aviso);
-        if (m.error) r = m; else { desde = m.origen; r = m.r; opciones.motivo = `${opciones.motivo ? `${opciones.motivo} · ` : ''}desde ${m.origen} (${m.libres} libres)`; }
-      } else r = await rutaA(dest, { nombre: desde }, tipo, aviso);
+        const m = await mejorOrigen(dest, tipo, opciones.camiones || 1, aviso, { forzar: true, excluir: yaUsados });
+        if (m.error) r = m; else { desde = m.origen; r = m.r; libres = m.libres; }
+      } else {
+        r = await rutaA(dest, { nombre: desde }, tipo, aviso);
+        if (opciones.camiones) libres = (await libresParaRuta(tipo, true))[desde] || 0;
+      }
+      if (!r.error && opciones.camiones && libres <= 0) r = { error: `En ${desde} no hay camiones con remolque ${tipo} libres` };
       if (r.error) { caja.innerHTML += `<br><span class="lth-mal">${r.error}</span>`; b.disabled = false; return; }
-      store.set('planCasa', { t: Date.now(), tramos: r.tramos, destino: opciones.destino || null, camiones: opciones.camiones || 0, tipo: opciones.tipo || null, origen: desde, motivo: opciones.motivo || '', aceptados: {} });
+      // Nunca más viajes que camiones libres en la salida: el resto queda como «faltan» para otra ciudad
+      const pedidos = opciones.camiones || 0;
+      const n = pedidos ? Math.min(pedidos, libres) : 0;
+      const motivo = `${opciones.motivo ? `${opciones.motivo} · ` : ''}desde ${desde}${pedidos ? ` (${n})` : ''}`;
+      let plan;
+      if (previo) {
+        plan = { ...previo, objetivo: { ...(previo.objetivo || Object.fromEntries(previo.tramos.map((t) => [tramoClave(t), previo.camiones]))) } };
+        r.tramos.forEach((t) => {
+          const k = tramoClave(t);
+          if (!plan.tramos.some((y) => tramoClave(y) === k)) plan.tramos.push(t);
+          plan.objetivo[k] = (plan.objetivo[k] || 0) + n;
+        });
+        plan.camiones += n;
+        plan.faltan = Math.max(0, previo.faltan - n);
+        plan.origenes = [...yaUsados, desde];
+        plan.motivo = `${previo.motivo} · +${n} desde ${desde}`;
+      } else {
+        plan = { t: Date.now(), tramos: r.tramos, destino: opciones.destino || null, camiones: n, pedidos, faltan: pedidos - n, origenes: [desde], tipo: opciones.tipo || null, origen: desde, motivo, aceptados: {} };
+      }
+      store.set('planCasa', plan);
       panelVolverCasa(todas);
       marcarTramoCasa(todas);
     };
@@ -1591,6 +1629,10 @@
         calcular(ok, dest, { destino: dest, camiones: parseInt(form.querySelector('#lth-r-n').value, 10) || 0, tipo: selTipo.value, origen: desde || null, auto: !desde });
       };
     });
+    if (plan?.faltan > 0 && plan.destino) {
+      boton2(`📍 Los ${plan.faltan} que faltan: desde la siguiente ciudad más cercana`, '#0ea5e9', (b) =>
+        calcular(b, plan.destino, { destino: plan.destino, camiones: plan.faltan, tipo: plan.tipo, auto: true, sumar: true }));
+    }
     if (plan) boton2('Olvidar la ruta', '#6b7280', () => { store.set('planCasa', null); panelVolverCasa(todas); });
     // Pedido desde la página de un proyecto: calcularlo al entrar
     const pend = store.get('planPendiente', null);
@@ -1619,14 +1661,14 @@
     if (!salida || tramoClave({ salida, destino }) !== k) return;
     p.aceptados = { ...(p.aceptados || {}), [k]: (p.aceptados?.[k] || 0) + 1 };
     store.set('planCasa', p);
-    if (p.aceptados[k] >= p.camiones) {
+    if (p.aceptados[k] >= (p.objetivo?.[k] ?? p.camiones)) {
       // Tramo completo: se desmarca para no aceptar de más
       store.set('viajeElegido', null);
       store.set('tramoMarcado', null);
       setTimeout(() => listas.forEach((l) => l.filas.forEach((y) => { y.radio.checked = false; y.r.classList.remove('clicked'); y.r.style.outline = ''; })), 120);
     }
     const caja = document.getElementById('lth-casa');
-    if (caja) caja.querySelector('.lth-ok')?.insertAdjacentHTML('afterend', ` <b>${p.aceptados[k]}/${p.camiones}</b>`);
+    if (caja) caja.querySelector('.lth-ok')?.insertAdjacentHTML('afterend', ` <b>${p.aceptados[k]}/${p.objetivo?.[k] ?? p.camiones}</b>`);
   }
 
   // Lista de proyectos (Aceptado / Disponible / otras): destaca los de tu tipo de remolque y dice si tienes
@@ -2349,7 +2391,7 @@
           const plan = store.get('planCasa', null);
           const deAqui = vs.filter((v) => normCiudad(v.salida) === normCiudad(ciudad));
           // Un tramo de la ruta planificada (con su tipo de remolque) manda; si no, el mejor de tu tipo de remolque
-          const pendiente = (t) => !plan.camiones || (plan.aceptados?.[tramoClave(t)] || 0) < plan.camiones;
+          const pendiente = (t) => tramoPendiente(plan, t);
           const tramo = plan && deAqui.find((v) => (!plan.tipo || v.tipo === plan.tipo) && plan.tramos.some((t) => tramoClave(t) === tramoClave(v) && pendiente(t)));
           const v = tramo || deAqui.filter((x) => !x.tipo || x.tipo === CFG.remolque).sort((a, b) => b.porMin - a.porMin)[0];
           if (!v) { delete cupos[ciudad]; sig = elegir(); return; }
