@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.89
+// @version      0.90
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -460,6 +460,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.90': 'Pausa de coger viajes, a prueba de carreras: si pausabas mientras el script buscaba el mejor viaje o leía los huecos, al terminar esa búsqueda volvía a ofrecer (y coger) el viaje. Ahora la pausa se mira en cada paso y justo antes de aceptar.',
     '0.89': 'Neumáticos desde el Almacén: al arreglar una carga bloqueada por neumáticos, se montan y se manda a conducir en la misma pulsación (antes se ponía en verde sin haber salido y la lista volvía a ella más tarde para mandarla). Repostando o durmiendo se queda en azul hasta que sale. Ya no se apunta dos veces el mismo arreglo.',
     '0.88': 'Coger viajes desde el Almacén, rehecho: todo se lee al momento (antes el garaje venía de una caché de 45 s y un camión que ya había salido seguía contando en su ciudad); los que vienen de camino ya no cuentan (ajuste para volver a contarlos); tope global de cargas = camiones; y justo antes de aceptar se relee el Almacén. Nuevo: P o el botón «⏸ Pausar coger viajes» para acabar sin cargas. Repostaje: en el modo lista ya no te manda a la Estación antes de descargar (se pisaba con el resto); cada camión se reposta al terminar su carga si lleva menos del 60 %.',
     '0.87': 'Revisión general: código ordenado por bloques con índice; todas las llamadas al juego van por una sola fila con el mismo ritmo (antes había tres copias); el neto previsto de Viajes cede el paso a tus pulsaciones; tras «terminar» el hueco para coger viajes se recalcula agrupado (cada 8 s como mucho); comentarios de ajustes corregidos.',
@@ -2053,7 +2054,10 @@
     store.set('viajesDisp', { t: Date.now(), lista });
     return lista;
   }
+  // Pausa de coger viajes desde el Almacén (P): se mira en cada paso, también justo antes de aceptar
+  const cogerPausado = () => store.get('cogerPausado', false);
   async function aceptarViaje(id) {
+    if (cogerPausado()) return { ok: false, pausado: true, txt: 'coger viajes está en pausa' };
     // Como el formulario de Viajes: POST con freight[]=id
     const txt = await peticion('ajax/trip_accept.php', {
       method: 'POST',
@@ -2168,7 +2172,8 @@
     let presupuesto = 0;     // tope global de viajes que aún se pueden coger
     let totalCamiones = 0;
     let cuposLeidos = 0;
-    const pausadoCoger = () => store.get('cogerPausado', false);
+    const pausadoCoger = cogerPausado;
+    const puedeCoger = () => CFG.viajesDesdeAlmacen && !pausadoCoger() && Object.keys(cupos).length > 0;
     const OCUPAN = ['Cargando', 'Cargado', 'Conduciendo'];
     const LLEGADAS = ['Llegado', 'Descargando', 'Descargado'];
     const contarPor = (lista, campo) => { const o = {}; lista.forEach((c) => { if (c[campo]) o[c[campo]] = (o[c[campo]] || 0) + 1; }); return o; };
@@ -2210,7 +2215,7 @@
           if (n > 0) cupos[x] = n;
         });
         // El tope global manda sobre la suma de las ciudades
-        if (presupuesto <= 0) cupos = {};
+        if (presupuesto <= 0 || pausadoCoger()) cupos = {}; // la pausa puede llegar mientras se leía
         cuposLeidos = Date.now();
         console.debug('[LTH] hueco para coger viajes', { cupos, presupuesto, totalCamiones, capacidad });
       } catch (e) { console.error('[LTH]', e); cupos = {}; presupuesto = 0; }
@@ -2280,10 +2285,10 @@
     const elegirEscalonado = (lista) => {
       for (const f of ORDEN_ESC) {
         // Antes de asignar: si hay ciudades con camiones libres, coger viaje para ellas
-        if (f === 'Aceptado' && CFG.viajesDesdeAlmacen && Object.keys(cupos).length) return { coger: Object.entries(cupos).sort((p, q) => q[1] - p[1])[0][0] };
+        if (f === 'Aceptado' && puedeCoger()) return { coger: Object.entries(cupos).sort((p, q) => q[1] - p[1])[0][0] };
         const c = lista.find((x) => x.estado === f); if (c) return c;
       }
-      if (CFG.viajesDesdeAlmacen && Object.keys(cupos).length) return { coger: Object.entries(cupos).sort((p, q) => q[1] - p[1])[0][0] };
+      if (puedeCoger()) return { coger: Object.entries(cupos).sort((p, q) => q[1] - p[1])[0][0] };
       return null;
     };
     const elegir = () => {
@@ -2327,6 +2332,7 @@
           const tramo = plan && deAqui.find((v) => (!plan.tipo || v.tipo === plan.tipo) && plan.tramos.some((t) => tramoClave(t) === tramoClave(v) && pendiente(t)));
           const v = tramo || deAqui.filter((x) => !x.tipo || x.tipo === CFG.remolque).sort((a, b) => b.porMin - a.porMin)[0];
           if (!v) { delete cupos[ciudad]; sig = elegir(); return; }
+          if (pausadoCoger() || sig?.coger !== ciudad) return; // pausado o ya se ha pasado a otra cosa mientras buscaba
           sig = { coger: ciudad, viaje: v };
           pintarLinea(info, COLOR_EXTRA.coger);
           info.innerHTML = `<b>Espacio</b>: coger viaje <b>${v.salida} → ${v.destino}</b> · ${fmt(v.km)} km · ${fmt(v.neto)} € · ${fmt(v.porMin)}/min${tramo ? ' 📍 tramo de la ruta' : ''}` +
@@ -2601,6 +2607,7 @@
       if (sig?.coger) {
         if (!sig.viaje) return; // aún buscando
         const { coger: ciudad, viaje: v } = sig;
+        if (pausadoCoger()) { cupos = {}; sig = elegir(); return; }
         ocupado = true;
         cartel(`🚚 Comprobando hueco en ${ciudad}…`, COLOR_EXTRA.coger, 0);
         try {
