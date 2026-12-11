@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.91
+// @version      0.92
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -460,6 +460,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.92': 'Acciones desde el Almacén con «¡Solicitud no válida!»: era el token de la sesión guardado de la vez anterior; al volver a entrar en el juego cambia. Ahora se coge de cada página que lo tenga y, si el juego lo rechaza, se renueva solo y se repite la acción.',
     '0.91': 'Repostar al terminar, arreglado: la ficha de una carga ya llegada no enseña el camión ni su depósito, así que nunca repostaba. Ahora el camión y su combustible se apuntan al mandarla a conducir (o al abrir su ficha) y al terminar se reposta si lo que le queda está por debajo del % de Ajustes.',
     '0.90': 'Pausa de coger viajes, a prueba de carreras: si pausabas mientras el script buscaba el mejor viaje o leía los huecos, al terminar esa búsqueda volvía a ofrecer (y coger) el viaje. Ahora la pausa se mira en cada paso y justo antes de aceptar.',
     '0.89': 'Neumáticos desde el Almacén: al arreglar una carga bloqueada por neumáticos, se montan y se manda a conducir en la misma pulsación (antes se ponía en verde sin haber salido y la lista volvía a ella más tarde para mandarla). Repostando o durmiendo se queda en azul hasta que sale. Ya no se apunta dos veces el mismo arreglo.',
@@ -1927,8 +1928,18 @@
   // Llamada a una acción del juego, en la misma fila que las lecturas.
   // Si contesta mal pero sin decir por qué, es su freno por demasiadas acciones: se reintenta sola dos veces.
   async function llamarJuego(php, datos) {
+    let tokenRenovado = false;
     for (let intento = 0; ; intento++) {
       const html = await llamarJuegoUnaVez(php, datos);
+      // «Solicitud no válida» con token: el token es de la sesión y cambia al volver a entrar en el juego.
+      // Se coge uno nuevo de la ficha de la carga y se repite una vez.
+      if (!tokenRenovado && 'token' in datos && /solicitud no v[aá]lida/i.test(html || '')) {
+        tokenRenovado = true;
+        const n = datos.f || datos.n;
+        const nuevo = await tokenJuego(await cargarDoc(n ? `index.php?a=freight&n=${n}` : 'index.php?a=warehouse'));
+        if (nuevo && nuevo !== datos.token) { apuntarRespuesta(`${php} (token caducado: renovado)`, html); datos = { ...datos, token: nuevo }; intento--; continue; }
+        return html;
+      }
       if (!respuestaMala(html) || textoRespuesta(html) || intento >= 2) return html;
       apuntarRespuesta(`${php} (frenado, reintento ${intento + 1})`, html);
       await esperarMs(1500 * (intento + 1));
@@ -2447,8 +2458,12 @@
       guardarRonda(cargas);
       if (c.estado !== 'Aceptado') actual = c.n; // tras asignar, la misma carga sigue (falta cargarla)
     };
+    // El Almacén no trae el token de las acciones: la primera acción de cada carga de página lo coge de la ficha
+    // (el guardado puede ser de una sesión anterior y el juego lo rechaza con «¡Solicitud no válida!»)
+    let tokenFresco = false;
     async function hacer(c) {
       const fase = c.estado;
+      if (!tokenFresco) { await tokenJuego(await cargarDoc(`index.php?a=freight&n=${c.n}`)); tokenFresco = true; }
       const tok = await tokenJuego(null);
       let extra = '';
       if (fase === 'Aceptado' && !c.asignada) {
@@ -4522,6 +4537,9 @@
   }
 
   // ##################### 10. ARRANQUE #####################
+
+  // El token de las acciones es de la sesión: se coge de la página en cuanto aparezca
+  tokenJuego(document);
 
   // ===== Arranque =====
   try {
