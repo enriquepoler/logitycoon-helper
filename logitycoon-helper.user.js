@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.92
+// @version      0.93
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -460,7 +460,8 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
-    '0.92': 'Acciones desde el Almacén con «¡Solicitud no válida!»: era el token de la sesión guardado de la vez anterior; al volver a entrar en el juego cambia. Ahora se coge de cada página que lo tenga y, si el juego lo rechaza, se renueva solo y se repite la acción.',
+    '0.93': 'Menos lecturas: el token ya no se lee en cada carga de página, solo cuando el juego lo rechaza (una vez por sesión). Repostar al terminar no añade lecturas: el camión se apunta con las que ya se hacían al asignar o al comprobar el combustible, y se borra al terminar la carga.',
+    '0.92': 'Acciones desde el Almacén con «¡Solicitud no válida!»: era el token de la sesión guardado de la vez anterior; al volver a entrar en el juego cambia. Ahora, si el juego lo rechaza, se renueva solo (una lectura por sesión) y se repite la acción. Repostar al terminar sin lecturas de más: el camión se apunta con las lecturas que ya se hacían al asignar o al mirar el combustible, y se olvida al terminar.',
     '0.91': 'Repostar al terminar, arreglado: la ficha de una carga ya llegada no enseña el camión ni su depósito, así que nunca repostaba. Ahora el camión y su combustible se apuntan al mandarla a conducir (o al abrir su ficha) y al terminar se reposta si lo que le queda está por debajo del % de Ajustes.',
     '0.90': 'Pausa de coger viajes, a prueba de carreras: si pausabas mientras el script buscaba el mejor viaje o leía los huecos, al terminar esa búsqueda volvía a ofrecer (y coger) el viaje. Ahora la pausa se mira en cada paso y justo antes de aceptar.',
     '0.89': 'Neumáticos desde el Almacén: al arreglar una carga bloqueada por neumáticos, se montan y se manda a conducir en la misma pulsación (antes se ponía en verde sin haber salido y la lista volvía a ella más tarde para mandarla). Repostando o durmiendo se queda en azul hasta que sale. Ya no se apunta dos veces el mismo arreglo.',
@@ -1979,7 +1980,7 @@
   function apuntarCamion(n, t) {
     if (!t) return;
     const todo = store.get('camionCarga', {});
-    Object.keys(todo).forEach((k) => { if (Date.now() - todo[k].tm > 2 * 86400000) delete todo[k]; });
+    Object.keys(todo).forEach((k) => { if (Date.now() - todo[k].tm > 6 * 3600000) delete todo[k]; }); // 6 h de sobra
     todo[n] = { t, tm: Date.now() };
     store.set('camionCarga', todo);
   }
@@ -2458,12 +2459,10 @@
       guardarRonda(cargas);
       if (c.estado !== 'Aceptado') actual = c.n; // tras asignar, la misma carga sigue (falta cargarla)
     };
-    // El Almacén no trae el token de las acciones: la primera acción de cada carga de página lo coge de la ficha
-    // (el guardado puede ser de una sesión anterior y el juego lo rechaza con «¡Solicitud no válida!»)
-    let tokenFresco = false;
+    // El token de las acciones se reutiliza; si es de una sesión anterior, llamarJuego lo renueva al primer
+    // «¡Solicitud no válida!» (una lectura por sesión, no por acción)
     async function hacer(c) {
       const fase = c.estado;
-      if (!tokenFresco) { await tokenJuego(await cargarDoc(`index.php?a=freight&n=${c.n}`)); tokenFresco = true; }
       const tok = await tokenJuego(null);
       let extra = '';
       if (fase === 'Aceptado' && !c.asignada) {
@@ -2495,6 +2494,7 @@
         // (así asignar y cargar no espera una lectura más)
         const comb = falta.includes('Camión') ? null : combustibleDeCarga(doc);
         apuntarCombustible(c.n, comb);
+        if (!falta.includes('Camión')) apuntarCamion(c.n, camionDeCarga(doc).t); // misma lectura, sin coste
         extra = comb && comb.lleva < comb.gasto ? ' · ⛽ no llega: reposta antes de conducir' : '';
       }
       // Antes de conducir: el camión tiene que llevar combustible para todo el viaje. Si se queda tirado hay que
@@ -2503,13 +2503,13 @@
         // Se lee la carga (una lectura): combustible al momento y qué camión lleva (para repostarlo al terminar)
         let comb = store.get('combustibleCarga', {})[c.n];
         let cam = { t: store.get('camionCarga', {})[c.n]?.t || null };
-        if (!comb || comb.lleva < comb.gasto || !cam.t) {
+        if (!comb || comb.lleva < comb.gasto) {
           const doc = await cargarDoc(`index.php?a=freight&n=${c.n}`);
           await tokenJuego(doc);
           comb = combustibleDeCarga(doc);
           apuntarCombustible(c.n, comb);
-          cam = camionDeCarga(doc);
-          apuntarCamion(c.n, cam.t);
+          const leido = camionDeCarga(doc);
+          if (leido.t) { cam = leido; apuntarCamion(c.n, cam.t); }
         }
         if (comb && comb.lleva < comb.gasto) {
           // Se reposta aquí mismo (combustible de la corporación) en esta pulsación; sale cuando acabe
@@ -2536,7 +2536,10 @@
         const comb = store.get('combustibleCarga', {})[c.n];
         const queda = comb ? comb.lleva - comb.gasto : NaN;
         const bajo = !comb || !isFinite(queda) || queda < comb.cabe * CFG.repostarBajoPct / 100;
-        if (!t) extra = ' · ⛽ no sé qué camión era (salió antes de esta versión): no repostado';
+        // Ya no hace falta recordarlo
+        const tc = store.get('camionCarga', {}); delete tc[c.n]; store.set('camionCarga', tc);
+        const cc = store.get('combustibleCarga', {}); delete cc[c.n]; store.set('combustibleCarga', cc);
+        if (!t) extra = ' · ⛽ no sé qué camión era: no repostado';
         else if (bajo) {
           const rr = await repostarCamion(t);
           const cuanto = comb && isFinite(queda) ? ` (le quedan ~${fmt(Math.max(0, queda))}/${fmt(comb.cabe)} L)` : '';
