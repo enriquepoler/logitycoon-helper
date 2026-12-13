@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.97
+// @version      0.98
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -99,6 +99,10 @@
     avisoLlegada: true,           // notificación (y sonido) cuando llegan los camiones que van conduciendo
     sonidoLlegada: true,          // sonido con el aviso de llegada
     costeRenovarExtra: 0,         // € que vale tu tiempo por renovar cada camión
+    neumAlDescargar: true,        // modo lista: al descargar, mirar los neumáticos del camión y cambiarlos si van mal
+    neumCambiarPct: 30,           // … cambiarlos si están por debajo de este %
+    venderGastados: true,         // al montar un juego, vender los de la reserva por debajo del 20 %
+    avisoHuerfanas: true,         // Almacén: avisar de cargas aceptadas sin camión en su ciudad ni de camino
   };
   // La ventana de Ajustes, por secciones. Cada campo: k clave · t tipo (check, select, number, pct, text) ·
   // l etiqueta · d explicación corta · u unidad · o opciones [valor, texto] · si: solo tiene sentido si ese ajuste está activo
@@ -120,6 +124,7 @@
       { k: 'contarLlegando', t: 'check', l: '…contando los que vienen de camino', d: 'Coge antes, pero con más riesgo de que sobren cargas', si: 'viajesDesdeAlmacen' },
       { k: 'dormirBajoPct', t: 'pct', l: 'Mandar a dormir camioneros por debajo de', d: '0 = nunca' },
       { k: 'rondaEncadenada', t: 'check', l: 'Al acabar, seguir a Estación y Viajes', d: 'Con Espacio: Almacén → Estación de servicio → Viajes' },
+      { k: 'avisoHuerfanas', t: 'check', l: 'Avisar de cargas sin camión', d: 'Aceptadas en ciudades sin camión libre ni de camino, con botón para llevarlos', si: 'modoLista' },
     ] },
     { i: '⛽', t: 'Combustible', d: 'Repostar camiones y lo que te cuesta', c: [
       { k: 'repostarBajoPct', t: 'pct', l: 'Repostar camiones por debajo de', d: 'Vale para la Estación de servicio y para el repostaje automático. 99 = llenar siempre' },
@@ -128,6 +133,11 @@
       { k: 'fuentePorDefecto', t: 'select', l: 'Combustible con Espacio en la Estación', o: () => [['c', 'Corporación'], ['p', 'Público'], ['t', 'Tanque']] },
       { k: 'combustibleEurL', t: 'number', l: 'Lo que pagas por litro', u: '€/L', d: '0 = gratis (corporación)', step: 0.01 },
       { k: 'paisesCombustible', t: 'text', l: 'Países a vigilar', d: '«auto» = donde están tus camiones; o separados por comas' },
+    ] },
+    { i: '🛞', t: 'Neumáticos', d: 'Que ningún camión se quede parado por neumáticos', c: [
+      { k: 'neumAlDescargar', t: 'check', l: 'Revisarlos al descargar', d: 'Se cambian mientras descarga si van bajos o no son de la temporada', si: 'modoLista' },
+      { k: 'neumCambiarPct', t: 'pct', l: 'Cambiar si están por debajo de', si: 'neumAlDescargar' },
+      { k: 'venderGastados', t: 'check', l: 'Vender los gastados de la reserva al montar uno', d: 'Los que estén por debajo del 20 % (se cobra su valor)' },
     ] },
     { i: '🏭', t: 'Refinerías', c: [
       { k: 'transporteCombustible', t: 'select', l: 'Transporte refinería → estación', o: () => [['inmediata', 'Inmediato'], ['rapida', 'Rápido (45 min)'], ['defecto', 'Normal (3 h)']] },
@@ -594,6 +604,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.98': 'Neumáticos al descargar: en el modo lista, al llegar cada camión se miran sus neumáticos (solo si no se miraron hace poco) y, si van bajos o no son de la temporada, se cambian ahí mismo comprando si hace falta. Al montar un juego se venden los gastados de la reserva (por debajo del 20 %). En el Almacén, aviso de cargas aceptadas sin camión (ni libre en su ciudad ni de camino) con un botón que calcula en Viajes la ruta para llevar los que faltan. Todo se activa o quita en Ajustes (nueva sección Neumáticos).',
     '0.97': 'Neumáticos: ya no se monta un juego gastado de la reserva (montaba el mejor del tipo aunque fuera un 8 %, y el camión seguía sin poder salir). Solo se usan juegos de la reserva al 40 % o más y mejores que el que lleva; si no hay, se compra uno nuevo. Si con el juego cambiado sigue sin salir, el siguiente Espacio compra y monta uno nuevo.',
     '0.96': 'Ajustes rehechos: por secciones (flota, premium, Almacén, combustible, refinerías, viajes, avisos, empresa) con explicación, buscador, interruptores, deslizadores para los %, botones para pocas opciones, un punto naranja en lo cambiado y ↺ para volver al valor por defecto. Los que dependen de otro se atenúan si ese está apagado. Arreglado: el % de repostar salía dos veces (era el mismo ajuste y una casilla pisaba a la otra).',
     '0.95': 'Repostar en el modo lista: ahora al ir a descargar (justo antes), no al terminar, para que llene mientras descarga. Si el juego no dejara descargar mientras reposta, la carga espera un momento y se sigue con las demás.',
@@ -2312,10 +2323,28 @@
     return lista.filter((x) => !x.actual && x.id && x.tipo === tipo && x.pct >= minimo && (!lleva || lleva.tipo !== tipo || x.pct > lleva.pct))
       .sort((a, b) => b.pct - a.pct)[0];
   };
+  // Vender un juego de la reserva (lo mismo que el botón «Vender» de Garaje → Neumáticos)
+  async function venderNeumatico(id) {
+    const txt = await peticion('ajax/company_tires_sell.php', {
+      method: 'POST',
+      headers: { ...AJAX, 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+      body: new URLSearchParams({ 'sell-tires-id': id, 'sell-tires': '', moneychange: '0' }).toString(),
+    }, { accion: true });
+    apuntarRespuesta('company_tires_sell', txt);
+    try { return JSON.parse(txt).error === 'SUCCESS'; } catch (e) { return false; }
+  }
+  // Los juegos gastados de la reserva no sirven para nada: se venden (al % que tengan) para que no estorben
+  async function venderGastadosDe(lista) {
+    if (!CFG.venderGastados) return 0;
+    let n = 0;
+    for (const x of lista.filter((y) => !y.actual && y.id && y.pct < NEUM_MIN)) if (await venderNeumatico(x.id)) n++;
+    return n;
+  }
   // nuevo: comprar y montar uno nuevo sin mirar la reserva (si ya se montó uno y aun así no salía)
-  async function neumaticosCamion(t, { nuevo = false } = {}) {
+  // lista: la página de neumáticos del camión ya leída (para no leerla dos veces)
+  async function neumaticosCamion(t, { nuevo = false, lista: leida = null } = {}) {
     const tipo = tipoTxt(tipoNeumaticoQueToca());
-    let lista = leerNeumaticosCamion(await cargarDoc(`index.php?a=garage_truck_wtires&t=${t}`));
+    let lista = leida || leerNeumaticosCamion(await cargarDoc(`index.php?a=garage_truck_wtires&t=${t}`));
     let mejor = nuevo ? null : juegoUtil(lista, tipo, NEUM_MONTAR);
     let comprado = false;
     if (!mejor) {
@@ -2336,7 +2365,8 @@
     apuntarRespuesta('garage_tireswitch', html);
     const ok = !respuestaMala(html);
     if (ok) store.set('neumaticosT', { ...neumaticosT(), [t]: { tipo: mejor.tipo, pct: mejor.pct, t: Date.now() } });
-    return { ok, txt: ok ? `${comprado ? 'comprado y ' : ''}${mejor.tipo.toLowerCase()} al ${mejor.pct} % montado` : textoRespuesta(html) };
+    const vendidos = ok ? await venderGastadosDe(lista) : 0;
+    return { ok, txt: ok ? `${comprado ? 'comprado y ' : ''}${mejor.tipo.toLowerCase()} al ${mejor.pct} % montado${vendidos ? ` · ${vendidos} gastado(s) vendido(s)` : ''}` : textoRespuesta(html) };
   }
 
   function vueltaDesdeLista(cargas) {
@@ -2389,11 +2419,15 @@
     const LLEGADAS = ['Llegado', 'Descargando', 'Descargado'];
     const contarPor = (lista, campo) => { const o = {}; lista.forEach((c) => { if (c[campo]) o[c[campo]] = (o[c[campo]] || 0) + 1; }); return o; };
     const leerCupos = async () => {
-      if (!CFG.viajesDesdeAlmacen || pausadoCoger()) { cupos = {}; presupuesto = 0; return; }
+      const sinCoger = !CFG.viajesDesdeAlmacen || pausadoCoger();
+      if (sinCoger && !CFG.avisoHuerfanas) { cupos = {}; presupuesto = 0; return; }
       try {
-        const { camiones, personal } = await datosFlota(true);
-        const remolques = await remolquesFlota(true);
+        // Sin coger viajes basta con lo guardado (para el aviso de cargas sin camión): menos lecturas
+        const { camiones, personal } = await datosFlota(!sinCoger);
+        const remolques = await remolquesFlota(!sinCoger);
         const ya = leerCargas(await cargarDoc('index.php?a=warehouse'));
+        pintarHuerfanas(ya, camiones);
+        if (sinCoger) { cupos = {}; presupuesto = 0; return; }
         const conVehiculo = ya.filter((c) => OCUPAN.includes(c.estado));
         const aceptadas = ya.filter((c) => c.estado === 'Aceptado');
         totalCamiones = camiones.length;
@@ -2430,6 +2464,28 @@
         cuposLeidos = Date.now();
         console.debug('[LTH] hueco para coger viajes', { cupos, presupuesto, totalCamiones, capacidad });
       } catch (e) { console.error('[LTH]', e); cupos = {}; presupuesto = 0; }
+    };
+    // Cargas aceptadas que no tienen camión: en su ciudad no hay camiones libres (aparcados y sin carga que salga
+    // de allí) ni van de camino suficientes. Botón para llevar los que faltan (ruta calculada en Viajes)
+    const cajaHuerf = nota('');
+    const pintarHuerfanas = (ya, camiones) => {
+      if (!CFG.avisoHuerfanas) { cajaHuerf.innerHTML = ''; return; }
+      const aparcados = contarPor(camiones.filter((x) => x.loc && x.loc !== 'En camino'), 'loc');
+      const salen = contarPor(ya.filter((c) => ['Cargando', 'Cargado'].includes(c.estado)), 'origen');
+      const vienen = contarPor(ya.filter((c) => c.estado === 'Conduciendo'), 'destino');
+      const acept = contarPor(ya.filter((c) => c.estado === 'Aceptado'), 'origen');
+      const falta = Object.entries(acept).map(([x, n]) => [x, n - Math.max(0, (aparcados[x] || 0) - (salen[x] || 0)) - (vienen[x] || 0)]).filter(([, n]) => n > 0)
+        .sort((a, b) => b[1] - a[1]);
+      if (!falta.length) { cajaHuerf.innerHTML = ''; return; }
+      cajaHuerf.innerHTML = `🧭 <b>Cargas sin camión</b> <span class="lth-dim">(ni libre allí ni de camino)</span>` +
+        falta.map(([x, n]) => `<br>${x}: <b>${n}</b> <button data-huerf="${x}" data-n="${n}" style="margin-left:4px;background:#0ea5e9;color:#fff;border:0;border-radius:4px;padding:1px 6px;cursor:pointer">Llevar ${n} camión(es)</button>`).join('') +
+        (store.get('planCasa', null) ? '<br><span class="lth-dim">Ojo: sustituye la ruta que tienes en Viajes</span>' : '');
+      cajaHuerf.querySelectorAll('[data-huerf]').forEach((b) => {
+        b.onclick = () => {
+          store.set('planPendiente', { t: Date.now(), destino: b.dataset.huerf, camiones: Number(b.dataset.n), tipo: CFG.remolque, origen: null, motivo: 'cargas sin camión' });
+          location.href = 'index.php?a=trips';
+        };
+      });
     };
     // Justo antes de aceptar: una lectura del Almacén para ver lo que ha cambiado desde la lectura completa
     // (cargas aceptadas en otra pestaña o en Viajes, camiones que han salido de la ciudad). Solo resta, nunca suma.
@@ -2730,6 +2786,26 @@
           extra = rr.ok ? ` · ⛽ repostando${cuanto}` : ` · ⛽ no pude repostar: ${rr.txt || '?'}`;
           if (rr.ok) { const tc = store.get('camionCarga', {}); if (tc[c.n]) { tc[c.n].repostado = true; store.set('camionCarga', tc); } }
           cartel(rr.ok ? `⛽ #${c.numero} repostando${cuanto} · descargando…` : `✗ #${c.numero}: no pude repostar: ${rr.txt || '?'}`, rr.ok ? COLOR_EXTRA.comb : COLOR_EXTRA.mal, rr.ok ? 1500 : 4000);
+        }
+      }
+      // Al llegar, antes de descargar: neumáticos. Si se miraron hace poco y estaban bien, ni se leen; si no, una
+      // lectura de su página y, si van bajos o no son de la temporada, se cambian ya (comprando si hace falta)
+      if (fase === 'Llegado' && CFG.neumAlDescargar) {
+        const t = store.get('camionCarga', {})[c.n]?.t;
+        const toca = tipoTxt(tipoNeumaticoQueToca());
+        const v = t && neumaticosT()[t];
+        const fresco = v && Date.now() - v.t < 2 * 3600000 && v.tipo === toca && v.pct >= Math.max(50, CFG.neumCambiarPct + 20);
+        if (t && !fresco) {
+          try {
+            const lista = leerNeumaticosCamion(await cargarDoc(`index.php?a=garage_truck_wtires&t=${t}`));
+            const lleva = lista.find((x) => x.actual);
+            if (lleva) store.set('neumaticosT', { ...neumaticosT(), [t]: { tipo: lleva.tipo, pct: lleva.pct, t: Date.now() } });
+            if (lleva && (lleva.tipo !== toca || lleva.pct < CFG.neumCambiarPct)) {
+              const rn = await neumaticosCamion(t, { lista });
+              extra += rn.ok ? ` · 🛞 ${rn.txt} (llevaba ${lleva.tipo.toLowerCase()} al ${lleva.pct} %)` : ` · 🛞 no pude cambiarlos: ${rn.txt}`;
+              cartel(rn.ok ? `🛞 #${c.numero}: neumáticos cambiados al llegar ✓` : `✗ #${c.numero}: no pude cambiar los neumáticos: ${rn.txt}`, rn.ok ? COLOR_EXTRA.neum : COLOR_EXTRA.mal, rn.ok ? 1500 : 4000);
+            }
+          } catch (e) { console.error('[LTH]', e); }
         }
       }
       if (!tok) await tokenJuego(await cargarDoc(`index.php?a=freight&n=${c.n}`));
