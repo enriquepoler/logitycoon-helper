@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.96
+// @version      0.97
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -594,6 +594,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.97': 'Neumáticos: ya no se monta un juego gastado de la reserva (montaba el mejor del tipo aunque fuera un 8 %, y el camión seguía sin poder salir). Solo se usan juegos de la reserva al 40 % o más y mejores que el que lleva; si no hay, se compra uno nuevo. Si con el juego cambiado sigue sin salir, el siguiente Espacio compra y monta uno nuevo.',
     '0.96': 'Ajustes rehechos: por secciones (flota, premium, Almacén, combustible, refinerías, viajes, avisos, empresa) con explicación, buscador, interruptores, deslizadores para los %, botones para pocas opciones, un punto naranja en lo cambiado y ↺ para volver al valor por defecto. Los que dependen de otro se atenúan si ese está apagado. Arreglado: el % de repostar salía dos veces (era el mismo ajuste y una casilla pisaba a la otra).',
     '0.95': 'Repostar en el modo lista: ahora al ir a descargar (justo antes), no al terminar, para que llene mientras descarga. Si el juego no dejara descargar mientras reposta, la carga espera un momento y se sigue con las demás.',
     '0.94': 'Rutas con N camiones: nunca se piden más viajes que camiones con remolque libres en la ciudad de salida (antes pedías 9, había 6 y te hacía coger 9). Si faltan, el panel lo dice y un botón añade los que faltan desde la siguiente ciudad más cercana, con su propia cuenta por tramo. Los camiones que aún vienen de camino ya no cuentan como libres para salir.',
@@ -2303,10 +2304,19 @@
     const mal = !/comprad/i.test(texto || '') && (!j || /^(Error|Warning|Danger)$/i.test(j.errortype || '') || (!('newamount' in j) && /no (tienes|puedes|hay)|insuficiente|dinero/i.test(texto || '')));
     return { ok: !mal, txt: texto };
   }
-  async function neumaticosCamion(t) {
+  // Juego de la reserva que vale para montar: del tipo que toca, por encima del mínimo para montar y mejor que
+  // el que lleva (un 8 % de la reserva no saca de un apuro a un camión al 10 %)
+  const NEUM_MONTAR = 40;
+  const juegoUtil = (lista, tipo, minimo) => {
+    const lleva = lista.find((x) => x.actual);
+    return lista.filter((x) => !x.actual && x.id && x.tipo === tipo && x.pct >= minimo && (!lleva || lleva.tipo !== tipo || x.pct > lleva.pct))
+      .sort((a, b) => b.pct - a.pct)[0];
+  };
+  // nuevo: comprar y montar uno nuevo sin mirar la reserva (si ya se montó uno y aun así no salía)
+  async function neumaticosCamion(t, { nuevo = false } = {}) {
     const tipo = tipoTxt(tipoNeumaticoQueToca());
     let lista = leerNeumaticosCamion(await cargarDoc(`index.php?a=garage_truck_wtires&t=${t}`));
-    let mejor = lista.filter((x) => !x.actual && x.id && x.tipo === tipo).sort((a, b) => b.pct - a.pct)[0];
+    let mejor = nuevo ? null : juegoUtil(lista, tipo, NEUM_MONTAR);
     let comprado = false;
     if (!mejor) {
       // Sin reserva: se compra un juego (2.000 €) y se monta en la misma pulsación
@@ -2317,7 +2327,8 @@
       for (let i = 0; i < 3 && !mejor; i++) {
         if (i) await esperarMs(700);
         lista = leerNeumaticosCamion(await cargarDoc(`index.php?a=garage_truck_wtires&t=${t}`));
-        mejor = lista.filter((x) => !x.actual && x.id && x.tipo === tipo).sort((a, b) => b.pct - a.pct)[0];
+        // El recién comprado es el de más %; si hay varios nuevos, cualquiera vale
+        mejor = juegoUtil(lista, tipo, 90);
       }
       if (!mejor) return { ok: false, sinStock: true, txt: `compré un juego de ${tipo.toLowerCase()} pero no aparece aún: Espacio otra vez` };
     }
@@ -2361,6 +2372,7 @@
     let ocupado = false, actual = null, espera = null;
     // Arreglos pendientes (un Espacio cada uno): repostar, neumáticos, dormir al camionero de una carga bloqueada
     const porArreglar = [];
+    const neumMontados = new Set(); // camiones a los que ya se les cambió el juego en esta página
     // Hueco real por ciudad para coger viajes, sin cachés (todo leído al momento: garaje, camioneros, remolques y,
     // lo último, el Almacén). Un camión cuenta en una ciudad si el garaje lo ve aparcado allí y no tiene una carga
     // que sale de allí (cargando/cargado); los que llegan con carga cuentan cuando ya han llegado, no antes
@@ -2785,7 +2797,11 @@
         try {
           let r;
           if (a.tipo === 'comb') r = await repostarCamion(a.t);
-          else if (a.tipo === 'neum') r = await neumaticosCamion(a.t);
+          else if (a.tipo === 'neum') {
+            // Si a este camión ya se le montó un juego y sigue sin poder salir, se compra uno nuevo
+            r = await neumaticosCamion(a.t, { nuevo: neumMontados.has(a.t) });
+            if (r.ok) neumMontados.add(a.t);
+          }
           else r = await dormirEmpleado(a.e, a.energia);
           if (r.ok) {
             saltadasAqui.delete(a.c.n);
@@ -4042,7 +4058,7 @@
   // Con cola fija el «siguiente» es siempre el mismo venga de donde venga (antes podía saltarse alguno).
   async function stockNeumaticos(tipoT) {
     const doc = await cargarDoc('index.php?a=company_tires');
-    return [...doc.querySelectorAll('tr[id^="row-tires"]')].filter((r) => r.cells[1]?.textContent.trim() === tipoT && num(r.cells[2]?.textContent) >= NEUM_MIN).length;
+    return [...doc.querySelectorAll('tr[id^="row-tires"]')].filter((r) => r.cells[1]?.textContent.trim() === tipoT && num(r.cells[2]?.textContent) >= NEUM_MONTAR).length;
   }
   async function prepararPlanNeumaticos(gastados) {
     const tipo = tipoNeumaticoQueToca();
@@ -4072,7 +4088,7 @@
     const actual = lista.find((x) => x.actual);
     if (actual) store.set('neumaticosT', { ...neumaticosT(), [t]: { tipo: actual.tipo, pct: actual.pct, t: Date.now() } });
     const hayQueCambiar = !actual || actual.tipo !== tipoTxt(tipo) || actual.pct < NEUM_MIN;
-    const mejor = lista.filter((x) => !x.actual && x.b && x.tipo === tipoTxt(tipo)).sort((a, b) => b.pct - a.pct)[0];
+    const mejor = juegoUtil(lista, tipoTxt(tipo), NEUM_MONTAR);
     if (mejor && hayQueCambiar) { mejor.b.closest('tr').style.outline = '3px solid #3b82f6'; }
     const ids = store.get('ids.truck', null)?.ids || [];
     const pos = ids.indexOf(t);
