@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.99
+// @version      1.00
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -604,7 +604,8 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
-    '0.99': 'Coger viajes desde el Almacén con remolques de varios tipos: el hueco se cuenta por tipo de remolque en cada ciudad y solo se coge un viaje de un tipo que tenga remolque libre allí (antes se miraba solo tu remolque estándar, y un viaje sin tipo leído se daba por bueno). El aviso dice el tipo del viaje y el hueco de cada tipo.',
+    '1.00': 'Remolques de varios tipos, en Viajes y en el Almacén: el hueco de cada ciudad se cuenta por tipo de remolque. En Viajes, el marcado automático, los mejores bloques, el atenuado de filas y el aviso al aceptar miran que haya remolque libre del tipo del viaje (antes solo contaban camiones y podía marcarte un viaje de Refrigerado con solo un remolque Defecto libre). En el Almacén solo se coge un viaje de un tipo con remolque libre allí.',
+    '0.99': 'Coger viajes desde el Almacén con remolques de varios tipos: el hueco se cuenta por tipo de remolque en cada ciudad y solo se coge un viaje de un tipo que tenga remolque libre allí.',
     '0.98': 'Neumáticos al descargar: en el modo lista, al llegar cada camión se miran sus neumáticos (solo si no se miraron hace poco) y, si van bajos o no son de la temporada, se cambian ahí mismo comprando si hace falta. Al montar un juego se venden los gastados de la reserva (por debajo del 20 %). En el Almacén, aviso de cargas aceptadas sin camión (ni libre en su ciudad ni de camino) con un botón que calcula en Viajes la ruta para llevar los que faltan. Todo se activa o quita en Ajustes (nueva sección Neumáticos).',
     '0.97': 'Neumáticos: ya no se monta un juego gastado de la reserva (montaba el mejor del tipo aunque fuera un 8 %, y el camión seguía sin poder salir). Solo se usan juegos de la reserva al 40 % o más y mejores que el que lleva; si no hay, se compra uno nuevo. Si con el juego cambiado sigue sin salir, el siguiente Espacio compra y monta uno nuevo.',
     '0.96': 'Ajustes rehechos: por secciones (flota, premium, Almacén, combustible, refinerías, viajes, avisos, empresa) con explicación, buscador, interruptores, deslizadores para los %, botones para pocas opciones, un punto naranja en lo cambiado y ↺ para volver al valor por defecto. Los que dependen de otro se atenúan si ese está apagado. Arreglado: el % de repostar salía dos veces (era el mismo ajuste y una casilla pisaba a la otra).',
@@ -947,6 +948,18 @@
     const v = b[x];
     return v ? Math.min(v.aqui + v.llegan, v.camioneros) - v.aceptadas : 0;
   };
+  // Remolques por ciudad y tipo, con la misma regla que los camiones: aparcados allí, menos los de cargas que salen
+  // de allí y las aceptadas de ese tipo, más los que llegan con carga. Se lee al abrir Viajes (caché de 1 min)
+  let remolquesVivo = null; // () => { ciudad: { tipo: n } }
+  const remCupo = (x, tipo) => (remolquesVivo ? (remolquesVivo()[x]?.[tipo] || 0) : Infinity);
+  // Hueco para un viaje concreto: camión (con camionero) libre en su salida Y remolque libre de su tipo
+  const cupoViaje = (b, f) => (f?.tipo ? Math.min(cupoCiudad(b, f.salida), remCupo(f.salida, f.tipo)) : 0);
+  const porQueSinCupo = (b, f) => {
+    const v = b[f.salida];
+    if (!v || v.aqui + v.llegan === 0) return `No tienes camiones en ${f.salida}`;
+    if (cupoCiudad(b, f.salida) <= 0) return `${f.salida} ya está completa`;
+    return `En ${f.salida} no queda remolque ${f.tipo} libre`;
+  };
   // Atenúa los viajes que salen de ciudades sin camiones y, menos, los de ciudades ya completas
   function atenuarViajes() {
     if (!balanceVivo) return;
@@ -954,9 +967,9 @@
     listas.forEach((l) => l.filas.forEach(({ r, f }) => {
       if (!f?.salida) return;
       const v = b[f.salida];
-      const op = !v || v.aqui + v.llegan === 0 ? '0.35' : cupoCiudad(b, f.salida) <= 0 ? '0.6' : '';
+      const op = !v || v.aqui + v.llegan === 0 || remCupo(f.salida, f.tipo) <= 0 && cupoCiudad(b, f.salida) > 0 ? '0.35' : cupoViaje(b, f) <= 0 ? '0.6' : '';
       if (r.style.opacity !== op) r.style.opacity = op;
-      r.title = op === '0.35' ? `No tienes camiones en ${f.salida}` : op === '0.6' ? `${f.salida} ya está completa` : '';
+      r.title = op ? porQueSinCupo(b, f) : '';
     }));
   }
   // Bloques de viajes: como cada oferta se acepta una vez por camión, qué deja cada ruta con toda la flota disponible
@@ -1430,16 +1443,16 @@
       // ¿La ciudad de salida ya está completa? Primer Espacio avisa; otro en 5 s acepta igualmente
       const f = l.filas[i].f;
       const recienAvisado = avisoAceptar && avisoAceptar.firma === g.firma && Date.now() - avisoAceptar.t < 5000;
-      const todoCompleto = balanceVivo && Object.entries(balanceVivo()).every(([x, v]) => v.aqui + v.llegan === 0 || cupoCiudad(balanceVivo(), x) <= 0);
+      // Completo: ningún viaje de la lista tiene camión y remolque de su tipo libres en su salida
+      const todoCompleto = balanceVivo && listas.every((ll) => ll.filas.every((y) => !y.f?.salida || cupoViaje(balanceVivo(), y.f) <= 0));
       // Ronda encadenada: si no queda cupo en ninguna ciudad, el segundo Espacio lleva al Almacén (Enter acepta igualmente)
       if (todoCompleto && recienAvisado && e.code === 'Space') { e.preventDefault(); location.href = 'index.php?a=warehouse'; return; }
-      if (balanceVivo && f?.salida && cupoCiudad(balanceVivo(), f.salida) <= 0 && !recienAvisado) {
+      if (balanceVivo && f?.salida && cupoViaje(balanceVivo(), f) <= 0 && !recienAvisado) {
         avisoAceptar = { firma: g.firma, t: Date.now() };
-        const sinCamiones = !(balanceVivo()[f.salida]?.aqui + balanceVivo()[f.salida]?.llegan);
         const caja = document.getElementById('lth-aviso-viaje') || Object.assign(nota(''), { id: 'lth-aviso-viaje' });
         caja.innerHTML = todoCompleto
           ? '<span class="lth-ok">Bloque completo ✓</span> · <b>Espacio</b>: ir al Almacén a cargar · <b>Enter</b>: aceptar este igualmente'
-          : `<span class="lth-mal">⚠ ${sinCamiones ? `No tienes camiones en ${f.salida}` : `${f.salida} ya está completa`}</span>` +
+          : `<span class="lth-mal">⚠ ${porQueSinCupo(balanceVivo(), f)}</span>` +
             '<br><b>Espacio</b> otra vez (en 5 s) para aceptarlo igualmente';
         setTimeout(() => { if (Date.now() - avisoAceptar.t >= 5000) caja.innerHTML = ''; }, 5100);
         return e.preventDefault();
@@ -1908,7 +1921,7 @@
       store.set('tramoMarcado', null);
     }
     const b = balanceVivo ? balanceVivo() : null;
-    const mejores = todas.map((x) => ({ ...x, cupo: b ? Math.max(0, cupoCiudad(b, x.f.salida)) : 0 }))
+    const mejores = todas.map((x) => ({ ...x, cupo: b ? Math.max(0, cupoViaje(b, x.f)) : 0 }))
       .filter((x) => !b || x.cupo > 0)
       .sort((p, q) => q.f.porMin - p.f.porMin).slice(0, 3);
     const caja = document.getElementById('lth-bloques') || Object.assign(nota(''), { id: 'lth-bloques' });
@@ -1928,12 +1941,16 @@
   function autoElegirViaje() {
     if (!CFG.elegirViajeSolo || !balanceVivo || store.get('tramoMarcado', null)) return;
     const b = balanceVivo();
-    const salidaActual = (store.get('viajeElegido', null)?.firma || '').split('|')[0];
-    if (salidaActual && cupoCiudad(b, salidaActual) > 0) return;
-    const ciudades = Object.keys(b).filter((x) => cupoCiudad(b, x) > 0).sort((x, y) => cupoCiudad(b, y) - cupoCiudad(b, x));
     const todas = listas.flatMap((l) => l.filas.map((y) => ({ ...y, lista: l }))).filter((y) => y.f && isFinite(y.f.porMin));
+    // El marcado sigue mientras su viaje (camión + remolque de su tipo) tenga hueco
+    const firmaActual = store.get('viajeElegido', null)?.firma || '';
+    const salidaActual = firmaActual.split('|')[0];
+    const actualF = todas.find((y) => firma(y.f) === firmaActual)?.f;
+    if (actualF && cupoViaje(b, actualF) > 0) return;
+    const ciudades = Object.keys(b).filter((x) => cupoCiudad(b, x) > 0).sort((x, y) => cupoCiudad(b, y) - cupoCiudad(b, x));
     for (const x of ciudades) {
-      const mejor = todas.filter((y) => y.f.salida === x).sort((p, q) => q.f.porMin - p.f.porMin)[0];
+      // Solo viajes con remolque libre de su tipo en esa ciudad
+      const mejor = todas.filter((y) => y.f.salida === x && cupoViaje(b, y.f) > 0).sort((p, q) => q.f.porMin - p.f.porMin)[0];
       if (!mejor) continue;
       listas.forEach((l) => l.filas.forEach((y) => y.r.classList.remove('clicked')));
       mejor.radio.checked = true;
@@ -1941,19 +1958,33 @@
       elegir(mejor.lista, mejor.radio);
       mejor.r.scrollIntoView({ block: 'center', behavior: 'smooth' });
       const caja = document.getElementById('lth-auto-viaje') || Object.assign(nota(''), { id: 'lth-auto-viaje' });
-      caja.innerHTML = `➡ <b>${x}</b>: hueco para ${cupoCiudad(b, x)} · marcado ${mejor.f.salida} → ${mejor.f.destino}` +
+      caja.innerHTML = `➡ <b>${x}</b>: hueco para ${cupoViaje(b, mejor.f)} · marcado ${mejor.f.salida} → ${mejor.f.destino} (${mejor.f.tipo})` +
         `${salidaActual && salidaActual !== x ? ` <span class="lth-dim">(${salidaActual} ya está completa)</span>` : ''}<br><b>Espacio</b>: aceptar`;
       return;
     }
   }
   async function balanceViajes() {
     const caja = nota('Camiones por ciudad: leyendo…');
-    let datos, extra = {};
+    let datos, extra = {}, rems = null, extraTipo = {};
+    const calcularRemolques = () => {
+      if (!rems) return {};
+      const o = {};
+      const suma = (x, t, n) => { if (!x || !t) return; o[x] = o[x] || {}; o[x][t] = (o[x][t] || 0) + n; };
+      rems.filter((r) => r.loc && r.loc !== 'En camino').forEach((r) => suma(r.loc, r.tipo, 1));
+      datos.cargas.forEach((c) => {
+        if (['Cargando', 'Cargado'].includes(c.estado)) suma(c.origen, c.tipo, -1);
+        else if (c.estado === 'Aceptado') suma(c.origen, c.tipo, -1);
+        else if (c.estado === 'Conduciendo') suma(c.destino, c.tipo, 1);
+      });
+      Object.entries(extraTipo).forEach(([k, n]) => { const [x, t] = k.split('|'); suma(x, t, -n); });
+      return o;
+    };
     const pintar = () => {
       const min = Math.round((Date.now() - datos.leido) / 60000);
       caja.innerHTML = `Camiones por ciudad <span class="lth-dim">(${datos.camiones.length} camiones · garaje leído ${min ? `hace ${min} min` : 'ahora'})</span><br>` +
         htmlBalance(balancePorCiudad(datos, extra));
       balanceVivo = () => balancePorCiudad(datos, extra);
+      remolquesVivo = rems ? calcularRemolques : null;
       atenuarViajes();
       bloquesViajes();
       // Tras aceptar, el juego desmarca y se restaura la selección (50 ms): se elige después
@@ -1962,16 +1993,22 @@
     // Releer todo: garaje, empleados y almacén (tras comprar camiones, contratar o mover gente)
     boton('↻ Recalcular camiones por ciudad', async (b) => {
       b.textContent = 'Leyendo…';
-      try { datos = await datosFlota(true); extra = {}; pintar(); } finally { b.textContent = '↻ Recalcular camiones por ciudad'; }
+      try { datos = await datosFlota(true); rems = await remolquesFlota(true); extra = {}; extraTipo = {}; pintar(); } finally { b.textContent = '↻ Recalcular camiones por ciudad'; }
     }).classList.add('lth-sec');
     try {
       datos = await datosFlota();
       pintar();
+      // Remolques por tipo: hasta tenerlos, solo cuentan los camiones
+      remolquesFlota().then((r) => { rems = r; pintar(); }).catch((e) => console.error('[LTH]', e));
       if (W.jQuery) W.jQuery(W.document).on('ajaxComplete', (ev, xhr, ajustes) => {
         if (!/trip_accept/.test(ajustes?.url || '')) return;
         contarTramoAceptado(xhr?.responseText);
-        const salida = (store.get('viajeElegido', null)?.firma || '').split('|')[0];
-        if (salida) { extra[salida] = (extra[salida] || 0) + 1; pintar(); }
+        const [salida, , tipo] = (store.get('viajeElegido', null)?.firma || '').split('|');
+        if (salida) {
+          extra[salida] = (extra[salida] || 0) + 1;
+          if (tipo) extraTipo[`${salida}|${tipo}`] = (extraTipo[`${salida}|${tipo}`] || 0) + 1;
+          pintar();
+        }
       });
     } catch (e) { caja.textContent = 'No pude leer la flota (mira la consola)'; console.error('[LTH]', e); }
   }
