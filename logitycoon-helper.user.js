@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      0.98
+// @version      0.99
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -604,6 +604,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '0.99': 'Coger viajes desde el Almacén con remolques de varios tipos: el hueco se cuenta por tipo de remolque en cada ciudad y solo se coge un viaje de un tipo que tenga remolque libre allí (antes se miraba solo tu remolque estándar, y un viaje sin tipo leído se daba por bueno). El aviso dice el tipo del viaje y el hueco de cada tipo.',
     '0.98': 'Neumáticos al descargar: en el modo lista, al llegar cada camión se miran sus neumáticos (solo si no se miraron hace poco) y, si van bajos o no son de la temporada, se cambian ahí mismo comprando si hace falta. Al montar un juego se venden los gastados de la reserva (por debajo del 20 %). En el Almacén, aviso de cargas aceptadas sin camión (ni libre en su ciudad ni de camino) con un botón que calcula en Viajes la ruta para llevar los que faltan. Todo se activa o quita en Ajustes (nueva sección Neumáticos).',
     '0.97': 'Neumáticos: ya no se monta un juego gastado de la reserva (montaba el mejor del tipo aunque fuera un 8 %, y el camión seguía sin poder salir). Solo se usan juegos de la reserva al 40 % o más y mejores que el que lleva; si no hay, se compra uno nuevo. Si con el juego cambiado sigue sin salir, el siguiente Espacio compra y monta uno nuevo.',
     '0.96': 'Ajustes rehechos: por secciones (flota, premium, Almacén, combustible, refinerías, viajes, avisos, empresa) con explicación, buscador, interruptores, deslizadores para los %, botones para pocas opciones, un punto naranja en lo cambiado y ↺ para volver al valor por defecto. Los que dependen de otro se atenúan si ese está apagado. Arreglado: el % de repostar salía dos veces (era el mismo ajuste y una casilla pisaba a la otra).',
@@ -2409,6 +2410,7 @@
     // (salvo el ajuste «contar los que vienen de camino»). Además hay un tope global: camiones totales menos los
     // que llevan carga menos todas las aceptadas, para que nunca se acepten más cargas que camiones existen.
     let cupos = {};
+    let cuposTipo = {};      // por ciudad: { tipo de remolque: remolques libres }
     let capacidad = {};      // por ciudad: { max, tipo: {tipo: n}, idsFuera: Set } en la última lectura completa
     let presupuesto = 0;     // tope global de viajes que aún se pueden coger
     let totalCamiones = 0;
@@ -2442,6 +2444,7 @@
         const ciudades = new Set([...Object.keys(camAqui), ...Object.keys(vienen)]);
         capacidad = {};
         cupos = {};
+        cuposTipo = {};
         ciudades.forEach((x) => {
           const sal = (c) => c.origen === x && ['Cargando', 'Cargado'].includes(c.estado);
           const camionesX = Math.max(0, (camAqui[x] || 0) - (saliendo[x] || 0)) + (vienen[x] || 0);
@@ -2456,8 +2459,10 @@
           // Las cargas de esta ciudad que ya tenían vehículo al leer: las que salgan después restan
           const idsFuera = new Set(ya.filter((c) => c.origen === x && c.estado !== 'Aceptado').map((c) => c.n));
           capacidad[x] = { max, tipo, idsFuera, acept: contarPor(aceptadas.filter((c) => c.origen === x), 'tipo') };
-          const n = Math.min(max - aceptadas.filter((c) => c.origen === x).length, Math.max(0, tipo[CFG.remolque] || 0));
-          if (n > 0) cupos[x] = n;
+          // Hueco por tipo de remolque: en una ciudad con remolques de dos tipos, cada viaje va con el suyo
+          const porTipo = Object.fromEntries(Object.entries(tipo).filter(([, k]) => k > 0));
+          const n = Math.min(max - aceptadas.filter((c) => c.origen === x).length, Object.values(porTipo).reduce((a, b) => a + b, 0));
+          if (n > 0) { cupos[x] = n; cuposTipo[x] = porTipo; }
         });
         // El tope global manda sobre la suma de las ciudades
         if (presupuesto <= 0 || pausadoCoger()) cupos = {}; // la pausa puede llegar mientras se leía
@@ -2499,7 +2504,8 @@
       const deAqui = aceptadas.filter((c) => c.origen === ciudad);
       const salidas = ya.filter((c) => c.origen === ciudad && c.estado !== 'Aceptado' && !cap.idsFuera.has(c.n));
       const camionesLibres = cap.max - deAqui.length - salidas.length;
-      const t = tipoViaje || CFG.remolque;
+      if (!tipoViaje) return { n: 0, txt: 'no sé qué remolque pide el viaje' };
+      const t = tipoViaje;
       // cap.tipo ya tenía restadas las aceptadas de entonces: se devuelven y se restan las de ahora y las salidas
       const rem = (cap.tipo[t] || 0) + (cap.acept[t] || 0) - salidas.filter((c) => c.tipo === t).length - deAqui.filter((c) => c.tipo === t).length;
       const n = Math.min(camionesLibres, rem, global);
@@ -2596,14 +2602,17 @@
           const deAqui = vs.filter((v) => normCiudad(v.salida) === normCiudad(ciudad));
           // Un tramo de la ruta planificada (con su tipo de remolque) manda; si no, el mejor de tu tipo de remolque
           const pendiente = (t) => tramoPendiente(plan, t);
-          const tramo = plan && deAqui.find((v) => (!plan.tipo || v.tipo === plan.tipo) && plan.tramos.some((t) => tramoClave(t) === tramoClave(v) && pendiente(t)));
-          const v = tramo || deAqui.filter((x) => !x.tipo || x.tipo === CFG.remolque).sort((a, b) => b.porMin - a.porMin)[0];
+          // Solo viajes de un tipo de remolque que tenga hueco en esta ciudad (nunca un tipo desconocido)
+          const hayRemolque = (x) => x.tipo && (cuposTipo[ciudad]?.[x.tipo] || 0) > 0;
+          const tramo = plan && deAqui.find((v) => hayRemolque(v) && (!plan.tipo || v.tipo === plan.tipo) && plan.tramos.some((t) => tramoClave(t) === tramoClave(v) && pendiente(t)));
+          // Si no hay tramo: el mejor por minuto entre los tipos con hueco (primero el tuyo si empatan)
+          const v = tramo || deAqui.filter(hayRemolque).sort((a, b) => b.porMin - a.porMin || (b.tipo === CFG.remolque) - (a.tipo === CFG.remolque))[0];
           if (!v) { delete cupos[ciudad]; sig = elegir(); return; }
           if (pausadoCoger() || sig?.coger !== ciudad) return; // pausado o ya se ha pasado a otra cosa mientras buscaba
           sig = { coger: ciudad, viaje: v };
           pintarLinea(info, COLOR_EXTRA.coger);
-          info.innerHTML = `<b>Espacio</b>: coger viaje <b>${v.salida} → ${v.destino}</b> · ${fmt(v.km)} km · ${fmt(v.neto)} € · ${fmt(v.porMin)}/min${tramo ? ' 📍 tramo de la ruta' : ''}` +
-            `<br><span class="lth-dim">Hueco en ${ciudad}: ${cupos[ciudad]} · S: no coger más aquí</span>`;
+          info.innerHTML = `<b>Espacio</b>: coger viaje <b>${v.salida} → ${v.destino}</b> · ${v.tipo} · ${fmt(v.km)} km · ${fmt(v.neto)} € · ${fmt(v.porMin)}/min${tramo ? ' 📍 tramo de la ruta' : ''}` +
+            `<br><span class="lth-dim">Hueco en ${ciudad}: ${cupos[ciudad]} (${Object.entries(cuposTipo[ciudad] || {}).map(([k, n]) => `${k} ${n}`).join(' · ')}) · S: no coger más aquí</span>`;
         }).catch(() => { delete cupos[ciudad]; sig = elegir(); });
         return { coger: ciudad };
       }
@@ -2920,20 +2929,23 @@
         try {
           const h = await huecoAhora(ciudad, v.tipo);
           if (h.n <= 0) {
-            delete cupos[ciudad];
+            // Sin hueco para este tipo: se quita ese tipo; si la ciudad tiene otro con hueco, sigue
+            if (cuposTipo[ciudad]) delete cuposTipo[ciudad][v.tipo];
+            if (!Object.keys(cuposTipo[ciudad] || {}).length) delete cupos[ciudad];
             info.innerHTML = `<span class="lth-dim">No cojo en ${ciudad}: ${h.txt}</span>`;
             cartel(`✋ No cojo viaje en ${ciudad}: ${h.txt}`, COLOR_EXTRA.mal, 3000);
             ocupado = false;
             sig = elegir();
             return;
           }
-          cupos[ciudad] = h.n;
+          cupos[ciudad] = Math.min(cupos[ciudad] || h.n, h.n + Object.entries(cuposTipo[ciudad] || {}).filter(([k]) => k !== v.tipo).reduce((a, [, n]) => a + n, 0));
           cartel(`🚚 Cogiendo viaje ${v.salida} → ${v.destino}…`, COLOR_EXTRA.coger, 0);
           const r = await aceptarViaje(v.id);
           if (r.ok) {
             aceptadosAqui++;
             cupos[ciudad] = (cupos[ciudad] || 1) - 1;
-            if (cupos[ciudad] <= 0) delete cupos[ciudad];
+            if (cuposTipo[ciudad]?.[v.tipo] > 0 && --cuposTipo[ciudad][v.tipo] <= 0) delete cuposTipo[ciudad][v.tipo];
+            if (cupos[ciudad] <= 0 || !Object.keys(cuposTipo[ciudad] || {}).length) delete cupos[ciudad];
             if (--presupuesto <= 0) cupos = {};
             store.set('faseRonda', 'Aceptado');
             info.innerHTML = `✅ Aceptado ${v.salida} → ${v.destino} (${aceptadosAqui} en esta tanda)`;
