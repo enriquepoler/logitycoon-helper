@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      1.02
+// @version      1.03
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -604,6 +604,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '1.03': 'Vuelta a casa con saltos: si en una ciudad no hay viaje que acerque, o el camión ya está cerca de la sede (menos de 800 km), se busca una cadena de hasta 3 viajes que llegue a casa aunque el primero aleje un poco, y se coge su primer tramo. Así Zaragoza o Lyon no se quedan esperando a que salga un directo. La ruta de cada ciudad se recuerda 10 min.',
     '1.02': 'Vuelta a casa con geografía real: las distancias a la sede salen de las coordenadas de las ciudades (el mismo archivo que usa el mapa de Inicio), así cada camión, aunque no haya viaje a casa, va cogiendo el que más lo acerca de verdad hacia tu país. La primera vez se completa la lista de ciudades de cada país (unas lecturas, una sola vez).',
     '1.01': 'Vuelta a casa de toda la flota (H en el Almacén, o botón en Viajes): cada camión que queda libre coge el viaje que más lo acerca a la sede (directo si lo hay; si no, el que más acerca y, entre parecidos, el que más paga), así vuelven todos cobrando. Los que ya están en la sede se quedan. El panel cuenta cuántos han llegado. Las distancias a la sede se aprenden de los viajes que salen de ella y se guardan.',
     '1.00': 'Remolques de varios tipos, en Viajes y en el Almacén: el hueco de cada ciudad se cuenta por tipo de remolque. En Viajes, el marcado automático, los mejores bloques, el atenuado de filas y el aviso al aceptar miran que haya remolque libre del tipo del viaje (antes solo contaban camiones y podía marcarte un viaje de Refrigerado con solo un remolque Defecto libre). En el Almacén solo se coge un viaje de un tipo con remolque libre allí.',
@@ -1533,7 +1534,8 @@
   async function viajesDesde(nombre, pais) {
     const clave = `${pais}|${normCiudad(nombre)}`;
     const cache = store.get('viajesCiudad', {});
-    if (cache[clave] && Date.now() - cache[clave].t < 30 * 60 * 1000) return cache[clave].viajes;
+    // (las guardadas por versiones antiguas no traen el id del viaje: se vuelven a leer)
+    if (cache[clave] && Date.now() - cache[clave].t < 30 * 60 * 1000 && cache[clave].viajes.every((v) => 'id' in v)) return cache[clave].viajes;
     const c = (await ciudadesDePais(pais))[normCiudad(nombre)];
     if (!c) return [];
     const doc = await cargarDoc(`index.php?a=trips_all&t=${pais}&city=${c.id}`);
@@ -1541,6 +1543,7 @@
       const celdas = [...r.cells];
       const conBandera = celdas.find((x) => x.querySelector('img[src*="flags"]'));
       return {
+        id: r.querySelector('input[name="freight[]"]')?.value || null,
         pago: num(celdas[1]?.textContent),
         destino: conBandera?.textContent.trim() || '',
         pais: ((conBandera?.querySelector('img[src*="flags"]')?.getAttribute('src') || '').match(/(\d+)\.png/) || [])[1],
@@ -1556,7 +1559,7 @@
   }
   // Búsqueda: primero las ciudades que, según los viajes que salen de casa, están más cerca de casa
   const rutaACasa = (origen, tipo, aviso) => rutaA(CFG.ciudadSede, origen, tipo, aviso);
-  async function rutaA(casa, origen, tipo, aviso) {
+  async function rutaA(casa, origen, tipo, aviso, estimador = null) {
     aviso(`buscando dónde está ${casa}…`);
     const paisCasa = await paisDeCiudad(casa);
     if (!paisCasa) return { error: `No encuentro la ciudad «${casa}» en el juego (revisa el nombre)` };
@@ -1567,7 +1570,7 @@
     // Distancia aproximada a casa = km de los viajes que salen de casa hacia esa ciudad (la carretera es la misma)
     const dist = { [normCiudad(casa)]: 0 };
     (await viajesDesde(casa, paisCasa)).forEach((v) => { const k = normCiudad(v.destino); dist[k] = Math.min(dist[k] ?? Infinity, v.km); });
-    const estimar = (nombre, pais) => dist[normCiudad(nombre)] ?? (pais === paisCasa ? 600 : 2500);
+    const estimar = (nombre, pais) => estimador?.(nombre) ?? dist[normCiudad(nombre)] ?? (pais === paisCasa ? 600 : 2500);
     const cola = [{ nombre: origen.nombre, pais: paisOrigen, tramos: [], est: estimar(origen.nombre, paisOrigen) }];
     const vistas = new Set();
     let lecturas = 0;
@@ -1688,6 +1691,24 @@
     const mejorD = Math.min(...cands.map((x) => x.dD));
     const top = cands.filter((x) => x.dD <= mejorD + 150).sort((a, b) => b.v.neto - a.v.neto)[0];
     return { v: top.v, txt: `🏠 acerca a ${CFG.ciudadSede}: ${dX == null ? '?' : fmt(dX)} → ${fmt(top.dD)} km` };
+  }
+  // Cuando no hay viaje que acerque (o ya se está cerca de casa): buscar una cadena de hasta 3 viajes que llegue a
+  // casa, aunque el primero aleje un poco, y coger su primer tramo. Usa «Todos los viajes» de cada ciudad (una
+  // lectura por ciudad, guardada 30 min; como mucho 15) y se recuerda 10 min por ciudad y tipo de remolque
+  const rutasCasa = {};
+  async function primerTramoACasa(ciudad, tipo, D, aviso = () => {}) {
+    const clave = `${normCiudad(ciudad)}|${tipo}`;
+    const c = rutasCasa[clave];
+    if (c && Date.now() - c.t < 10 * 60 * 1000) return c.r;
+    const r = await rutaA(CFG.ciudadSede, { nombre: ciudad }, tipo, aviso, (nombre) => kmACasa(D, nombre));
+    const t = !r.error && r.tramos?.[0];
+    const res = t && t.id ? {
+      v: { ...t, salida: ciudad, tipo, neto: netoViaje(t.pago, t.km) },
+      txt: `🏠 ruta a ${CFG.ciudadSede} en ${r.tramos.length} viaje(s): ${[ciudad, ...r.tramos.map((x) => x.destino)].join(' → ')}`,
+      tramos: r.tramos,
+    } : null;
+    rutasCasa[clave] = { t: Date.now(), r: res };
+    return res;
   }
   // Distancia desde una ciudad a las demás: los km de los viajes que salen de ella (la carretera es la misma).
   // Una lectura por ciudad (guardada 30 min).
@@ -2780,8 +2801,19 @@
           // Solo viajes de un tipo de remolque que tenga hueco en esta ciudad (nunca un tipo desconocido)
           const hayRemolque = (x) => x.tipo && (cuposTipo[ciudad]?.[x.tipo] || 0) > 0;
           if (modoCasa()) {
-            distanciasACasa().then((D) => {
-              const h = viajeHaciaCasa(deAqui.filter(hayRemolque), ciudad, D);
+            distanciasACasa().then(async (D) => {
+              let h = viajeHaciaCasa(deAqui.filter(hayRemolque), ciudad, D);
+              // Sin viaje directo: si no hay ninguno que acerque, o ya está cerca (< 800 km), se busca una cadena de
+              // viajes que llegue a casa (aunque el primer salto aleje un poco) y se coge su primer tramo
+              const dX = kmACasa(D, ciudad);
+              if (!h || (!/directo/.test(h.txt) && dX != null && dX < 800)) {
+                for (const tipo of Object.keys(cuposTipo[ciudad] || {})) {
+                  if (pausadoCoger() || sig?.coger !== ciudad) return;
+                  info.innerHTML = `🏠 <b>${ciudad}</b>: buscando una ruta de varios viajes hasta ${CFG.ciudadSede}…`;
+                  const r = await primerTramoACasa(ciudad, tipo, D, (t) => { info.innerHTML = `🏠 <b>${ciudad}</b>: ${t}`; }).catch(() => null);
+                  if (r) { h = r; break; }
+                }
+              }
               if (pausadoCoger() || sig?.coger !== ciudad) return;
               if (!h) {
                 delete cupos[ciudad];
