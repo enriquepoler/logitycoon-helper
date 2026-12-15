@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      1.08
+// @version      1.09
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -604,6 +604,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '1.09': 'La vuelta a casa pasa a la tecla C en el Almacén (la H ya pliega el panel: con las dos a la vez se plegaba el panel al activar el modo). Chuleta (?) al día: P, C y el nuevo comportamiento del Espacio en Viajes.',
     '1.08': 'Almacén: otro caso de carga de más. Leer el garaje lleva unos segundos y, si mientras tanto un camión arrancaba a conducir, el garaje lo veía aún aparcado en su ciudad y contaba como libre. Ahora el Almacén se lee antes y después del garaje y lo que se ha puesto en marcha entre medias se resta (una lectura más por cálculo de huecos).',
     '1.07': 'Almacén: ya no coge cargas de más en ciudades por las que la flota está de paso. Con los tiempos −75 % una carga podía salir y terminar entre dos comprobaciones; al terminar desaparecía de la lista y su camión volvía a contar como libre en la ciudad de salida. Ahora lo gastado se cuenta por las cargas aceptadas en la última lectura y las que coge el script, y si esa lectura tiene más de 2 min se rehace antes de aceptar.',
     '1.06': 'Viajes: arreglado que se aceptaran viajes sin fin desde una ciudad sin hueco. Un segundo Espacio en 5 s aceptaba igualmente, así que pulsando seguido uno avisaba y el siguiente aceptaba. Ahora el Espacio nunca acepta un viaje sin camión y remolque libres en su salida; para forzarlo a propósito, Enter tras el aviso.',
@@ -611,7 +612,7 @@
     '1.04': 'Viajes: fuera «Calcular ruta a casa» (para toda la flota está «🏠 Vuelta a casa»; para unos pocos, «📍 Llevar camiones a una ciudad…», que ahora viene con tu sede puesta). Con la vuelta a casa activa, Viajes y el Almacén explican qué hace el Espacio en cada sitio.',
     '1.03': 'Vuelta a casa con saltos: si en una ciudad no hay viaje que acerque, o el camión ya está cerca de la sede (menos de 800 km), se busca una cadena de hasta 3 viajes que llegue a casa aunque el primero aleje un poco, y se coge su primer tramo. Así Zaragoza o Lyon no se quedan esperando a que salga un directo. La ruta de cada ciudad se recuerda 10 min.',
     '1.02': 'Vuelta a casa con geografía real: las distancias a la sede salen de las coordenadas de las ciudades (el mismo archivo que usa el mapa de Inicio), así cada camión, aunque no haya viaje a casa, va cogiendo el que más lo acerca de verdad hacia tu país. La primera vez se completa la lista de ciudades de cada país (unas lecturas, una sola vez).',
-    '1.01': 'Vuelta a casa de toda la flota (H en el Almacén, o botón en Viajes): cada camión que queda libre coge el viaje que más lo acerca a la sede (directo si lo hay; si no, el que más acerca y, entre parecidos, el que más paga), así vuelven todos cobrando. Los que ya están en la sede se quedan. El panel cuenta cuántos han llegado. Las distancias a la sede se aprenden de los viajes que salen de ella y se guardan.',
+    '1.01': 'Vuelta a casa de toda la flota (C en el Almacén, o botón en Viajes): cada camión que queda libre coge el viaje que más lo acerca a la sede (directo si lo hay; si no, el que más acerca y, entre parecidos, el que más paga), así vuelven todos cobrando. Los que ya están en la sede se quedan. El panel cuenta cuántos han llegado. Las distancias a la sede se aprenden de los viajes que salen de ella y se guardan.',
     '1.00': 'Remolques de varios tipos, en Viajes y en el Almacén: el hueco de cada ciudad se cuenta por tipo de remolque. En Viajes, el marcado automático, los mejores bloques, el atenuado de filas y el aviso al aceptar miran que haya remolque libre del tipo del viaje (antes solo contaban camiones y podía marcarte un viaje de Refrigerado con solo un remolque Defecto libre). En el Almacén solo se coge un viaje de un tipo con remolque libre allí.',
     '0.99': 'Coger viajes desde el Almacén con remolques de varios tipos: el hueco se cuenta por tipo de remolque en cada ciudad y solo se coge un viaje de un tipo que tenga remolque libre allí.',
     '0.98': 'Neumáticos al descargar: en el modo lista, al llegar cada camión se miran sus neumáticos (solo si no se miraron hace poco) y, si van bajos o no son de la temporada, se cambian ahí mismo comprando si hace falta. Al montar un juego se venden los gastados de la reserva (por debajo del 20 %). En el Almacén, aviso de cargas aceptadas sin camión (ni libre en su ciudad ni de camino) con un botón que calcula en Viajes la ruta para llevar los que faltan. Todo se activa o quita en Ajustes (nueva sección Neumáticos).',
@@ -698,10 +699,10 @@
 
   // ===== 1.8 Chuleta de atajos: tecla ? (o «? Atajos» en el panel) =====
   const VIAJES_ATAJOS = [['↑ ↓', 'Elegir viaje (el mejor queda junto al botón)'], ['Espacio / Enter', 'Aceptar el viaje marcado; se queda marcado para repetir'],
-    ['Espacio ×2', 'Si la ciudad de salida ya está completa, el primero avisa y el segundo acepta igual; si TODO está completo, el segundo te lleva al Almacén (Enter acepta igual)'], ['Clic en la fila', 'Marcar ese viaje']];
+    ['Espacio', 'Si la salida no tiene camión y remolque libres, solo avisa (nunca acepta); si TODO está completo, el segundo Espacio te lleva al Almacén'], ['Enter (tras el aviso)', 'Aceptar igualmente uno de más'], ['Clic en la fila', 'Marcar ese viaje']];
   const ATAJOS = {
     trips: VIAJES_ATAJOS, trips_all: VIAJES_ATAJOS, concernfreights: VIAJES_ATAJOS,
-    warehouse: [['Espacio', 'Hacer la acción de la siguiente carga (o abrirla, sin la vuelta desde el Almacén)'], ['O', 'Abrir la carga marcada'], ['S', 'Saltar la carga marcada (o el repostaje)'], ['R', 'Recargar el Almacén (también Espacio al final de la lista)'], ['Z', 'Buscar camioneros cansados; luego Espacio los duerme de uno en uno']],
+    warehouse: [['Espacio', 'Hacer la acción de la siguiente carga (o abrirla, sin la vuelta desde el Almacén)'], ['O', 'Abrir la carga marcada'], ['S', 'Saltar la carga marcada (o el repostaje)'], ['R', 'Recargar el Almacén (también Espacio al final de la lista)'], ['Z', 'Buscar camioneros cansados; luego Espacio los duerme de uno en uno'], ['P', 'Pausar / reanudar coger viajes'], ['C', 'Vuelta a casa de toda la flota (activar / quitar)']],
     freight: [['1', 'Asignar empleados'], ['2', 'Asignar camión'], ['3', 'Asignar remolque'], ['A', 'Asignar todo (premium)'],
       ['D', 'Acción principal: cargar, conducir, descargar, terminar'], ['N', 'Siguiente carga pendiente (mismo bloque)'],
       ['Espacio', 'El siguiente paso que falte; si el combustible no llega, el primero solo avisa; sin más cargas, sigue la ronda (Almacén o Estación)']],
@@ -1604,7 +1605,7 @@
     }
     return { error: `No he encontrado ruta a ${casa} en ${lecturas} ciudades (prueba más tarde: los viajes se renuevan cada ~90 min)` };
   }
-  // ===== Vuelta a casa de toda la flota (modo, tecla H en el Almacén) =====
+  // ===== Vuelta a casa de toda la flota (modo, tecla C en el Almacén) =====
   // Cada camión que queda libre coge el viaje que más lo acerca a la sede (directo si lo hay), cobrando por el
   // camino. Distancia a casa = km de los viajes que salen de casa hacia esa ciudad; se van acumulando para siempre
   // (las distancias no cambian). Ciudad sin dato: la del país más cercano a casa que se conozca, +150 km.
@@ -2697,7 +2698,7 @@
       const enCasa = camiones.filter((x) => normCiudad(x.loc) === normCiudad(CFG.ciudadSede)).length;
       cajaCasa.innerHTML = `🏠 <b>Vuelta a casa</b>: en ${CFG.ciudadSede} <b>${enCasa}</b> de ${camiones.length} camiones` +
         `<br><b>Espacio</b> como siempre: cuando un camión queda libre, el Espacio coge su siguiente viaje hacia ${CFG.ciudadSede} (directo, o el que más acerca, o el primer tramo de una ruta)` +
-        `<br><span class="lth-dim">Los que llegan a ${CFG.ciudadSede} se quedan quietos · H: quitar el modo</span>`;
+        `<br><span class="lth-dim">Los que llegan a ${CFG.ciudadSede} se quedan quietos · C: quitar el modo</span>`;
     };
     const pintarHuerfanas = (ya, camiones) => {
       pintarCasa(camiones);
@@ -3295,12 +3296,12 @@
       if (!ocupado) sig = elegir();
     };
     pintarPausa();
-    // Vuelta a casa (H)
+    // Vuelta a casa (C)
     const bCasa = boton('', () => alternarCasa());
     bCasa.classList.add('lth-sec');
     const pintarBotonCasa = () => {
       const on = modoCasa();
-      bCasa.textContent = on ? '🏠 Quitar vuelta a casa (H)' : `🏠 Vuelta a casa: todos a ${CFG.ciudadSede} (H)`;
+      bCasa.textContent = on ? '🏠 Quitar vuelta a casa (C)' : `🏠 Vuelta a casa: todos a ${CFG.ciudadSede} (C)`;
       bCasa.style.background = on ? '#0ea5e9' : '';
       bCasa.style.color = on ? '#fff' : '';
       bCasa.style.display = CFG.viajesDesdeAlmacen ? '' : 'none';
@@ -3325,7 +3326,7 @@
       else if (k === 's' && cansados.length) { cansados = []; sig = elegir(); }
       else if (k === 'z') buscarCansados();
       else if (k === 'p' && CFG.viajesDesdeAlmacen) alternarPausa();
-      else if (k === 'h' && CFG.viajesDesdeAlmacen) alternarCasa();
+      else if (k === 'c' && CFG.viajesDesdeAlmacen) alternarCasa(); // C de «casa» (la H pliega el panel)
       else if (k === 's' && sig?.c && !sig.esperando) { saltadasAqui.add(sig.c.n); marcar(sig.c, 'saltada', ''); actual = sig.c.n; sig = elegir(); }
       else return;
       e.preventDefault();
