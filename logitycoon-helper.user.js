@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      1.06
+// @version      1.07
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -604,6 +604,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '1.07': 'Almacén: ya no coge cargas de más en ciudades por las que la flota está de paso. Con los tiempos −75 % una carga podía salir y terminar entre dos comprobaciones; al terminar desaparecía de la lista y su camión volvía a contar como libre en la ciudad de salida. Ahora lo gastado se cuenta por las cargas aceptadas en la última lectura y las que coge el script, y si esa lectura tiene más de 2 min se rehace antes de aceptar.',
     '1.06': 'Viajes: arreglado que se aceptaran viajes sin fin desde una ciudad sin hueco. Un segundo Espacio en 5 s aceptaba igualmente, así que pulsando seguido uno avisaba y el siguiente aceptaba. Ahora el Espacio nunca acepta un viaje sin camión y remolque libres en su salida; para forzarlo a propósito, Enter tras el aviso.',
     '1.05': 'Viajes: el panel de rutas se llama «Llevar camiones a una ciudad» (antes seguía titulado «Volver a <sede>»); con una ruta guardada, «Ruta a <destino>».',
     '1.04': 'Viajes: fuera «Calcular ruta a casa» (para toda la flota está «🏠 Vuelta a casa»; para unos pocos, «📍 Llevar camiones a una ciudad…», que ahora viene con tu sede puesta). Con la vuelta a casa activa, Viajes y el Almacén explican qué hace el Espacio en cada sitio.',
@@ -2616,6 +2617,7 @@
     let presupuesto = 0;     // tope global de viajes que aún se pueden coger
     let totalCamiones = 0;
     let cuposLeidos = 0;
+    let cogidosDesdeLectura = {}; // por ciudad: { total, porTipo: {} } aceptados por el script tras la lectura completa
     const pausadoCoger = cogerPausado;
     const puedeCoger = () => CFG.viajesDesdeAlmacen && !pausadoCoger() && Object.keys(cupos).length > 0;
     const OCUPAN = ['Cargando', 'Cargado', 'Conduciendo'];
@@ -2659,7 +2661,11 @@
           const max = Math.min(camionesX, chofX);
           // Las cargas de esta ciudad que ya tenían vehículo al leer: las que salgan después restan
           const idsFuera = new Set(ya.filter((c) => c.origen === x && c.estado !== 'Aceptado').map((c) => c.n));
-          capacidad[x] = { max, tipo, idsFuera, acept: contarPor(aceptadas.filter((c) => c.origen === x), 'tipo') };
+          capacidad[x] = {
+            max, tipo, idsFuera,
+            acept: contarPor(aceptadas.filter((c) => c.origen === x), 'tipo'),
+            aceptIds: new Set(aceptadas.filter((c) => c.origen === x).map((c) => c.n)),
+          };
           // Hueco por tipo de remolque: en una ciudad con remolques de dos tipos, cada viaje va con el suyo
           const porTipo = Object.fromEntries(Object.entries(tipo).filter(([, k]) => k > 0));
           const n = Math.min(max - aceptadas.filter((c) => c.origen === x).length, Object.values(porTipo).reduce((a, b) => a + b, 0));
@@ -2670,6 +2676,7 @@
         // El tope global manda sobre la suma de las ciudades
         if (presupuesto <= 0 || pausadoCoger()) cupos = {}; // la pausa puede llegar mientras se leía
         cuposLeidos = Date.now();
+        cogidosDesdeLectura = {};
         console.debug('[LTH] hueco para coger viajes', { cupos, presupuesto, totalCamiones, capacidad });
       } catch (e) { console.error('[LTH]', e); cupos = {}; presupuesto = 0; }
     };
@@ -2713,13 +2720,18 @@
       const aceptadas = ya.filter((c) => c.estado === 'Aceptado');
       const global = totalCamiones - ya.filter((c) => OCUPAN.includes(c.estado)).length - aceptadas.length;
       if (global <= 0) return { n: 0, txt: `ya hay tantas cargas como camiones (${totalCamiones})` };
+      // Lo gastado desde la lectura completa, sin depender de que las cargas sigan en la lista (con los tiempos
+      // −75 % una carga puede salir y TERMINAR entre dos comprobaciones, y al terminar desaparece del Almacén):
+      // las aceptadas de entonces ya tienen su camión (sigan aceptadas, en marcha o terminadas), y las nuevas son
+      // las aceptadas de ahora que no estaban, o las que ha cogido el script, lo que sea mayor
       const deAqui = aceptadas.filter((c) => c.origen === ciudad);
-      const salidas = ya.filter((c) => c.origen === ciudad && c.estado !== 'Aceptado' && !cap.idsFuera.has(c.n));
-      const camionesLibres = cap.max - deAqui.length - salidas.length;
+      const nuevas = deAqui.filter((c) => !cap.aceptIds.has(c.n));
+      const yo = cogidosDesdeLectura[ciudad] || { total: 0, porTipo: {} };
+      const camionesLibres = cap.max - cap.aceptIds.size - Math.max(nuevas.length, yo.total);
       if (!tipoViaje) return { n: 0, txt: 'no sé qué remolque pide el viaje' };
       const t = tipoViaje;
-      // cap.tipo ya tenía restadas las aceptadas de entonces: se devuelven y se restan las de ahora y las salidas
-      const rem = (cap.tipo[t] || 0) + (cap.acept[t] || 0) - salidas.filter((c) => c.tipo === t).length - deAqui.filter((c) => c.tipo === t).length;
+      // cap.tipo ya tiene restadas las aceptadas de entonces; se restan las nuevas de este tipo
+      const rem = (cap.tipo[t] || 0) - Math.max(nuevas.filter((c) => c.tipo === t).length, yo.porTipo[t] || 0);
       const n = Math.min(camionesLibres, rem, global);
       return { n, txt: n > 0 ? '' : camionesLibres <= 0 ? `sin camión libre en ${ciudad}` : rem <= 0 ? `sin remolque ${t} libre en ${ciudad}` : 'sin hueco' };
     };
@@ -3168,6 +3180,11 @@
         ocupado = true;
         cartel(`🚚 Comprobando hueco en ${ciudad}…`, COLOR_EXTRA.coger, 0);
         try {
+          // Si la lectura completa tiene más de 2 min, se rehace antes de aceptar (los camiones se mueven rápido)
+          if (Date.now() - cuposLeidos > 2 * 60 * 1000) {
+            cartel(`🚚 Releyendo la flota antes de coger en ${ciudad}…`, COLOR_EXTRA.coger, 0);
+            await leerCupos();
+          }
           const h = await huecoAhora(ciudad, v.tipo);
           if (h.n <= 0) {
             // Sin hueco para este tipo: se quita ese tipo; si la ciudad tiene otro con hueco, sigue
@@ -3184,6 +3201,9 @@
           const r = await aceptarViaje(v.id);
           if (r.ok) {
             aceptadosAqui++;
+            const yo = cogidosDesdeLectura[ciudad] || (cogidosDesdeLectura[ciudad] = { total: 0, porTipo: {} });
+            yo.total++;
+            yo.porTipo[v.tipo] = (yo.porTipo[v.tipo] || 0) + 1;
             cupos[ciudad] = (cupos[ciudad] || 1) - 1;
             if (cuposTipo[ciudad]?.[v.tipo] > 0 && --cuposTipo[ciudad][v.tipo] <= 0) delete cuposTipo[ciudad][v.tipo];
             if (cupos[ciudad] <= 0 || !Object.keys(cuposTipo[ciudad] || {}).length) delete cupos[ciudad];
