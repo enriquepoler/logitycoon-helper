@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      1.01
+// @version      1.02
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -604,6 +604,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '1.02': 'Vuelta a casa con geografía real: las distancias a la sede salen de las coordenadas de las ciudades (el mismo archivo que usa el mapa de Inicio), así cada camión, aunque no haya viaje a casa, va cogiendo el que más lo acerca de verdad hacia tu país. La primera vez se completa la lista de ciudades de cada país (unas lecturas, una sola vez).',
     '1.01': 'Vuelta a casa de toda la flota (H en el Almacén, o botón en Viajes): cada camión que queda libre coge el viaje que más lo acerca a la sede (directo si lo hay; si no, el que más acerca y, entre parecidos, el que más paga), así vuelven todos cobrando. Los que ya están en la sede se quedan. El panel cuenta cuántos han llegado. Las distancias a la sede se aprenden de los viajes que salen de ella y se guardan.',
     '1.00': 'Remolques de varios tipos, en Viajes y en el Almacén: el hueco de cada ciudad se cuenta por tipo de remolque. En Viajes, el marcado automático, los mejores bloques, el atenuado de filas y el aviso al aceptar miran que haya remolque libre del tipo del viaje (antes solo contaban camiones y podía marcarte un viaje de Refrigerado con solo un remolque Defecto libre). En el Almacén solo se coge un viaje de un tipo con remolque libre allí.',
     '0.99': 'Coger viajes desde el Almacén con remolques de varios tipos: el hueco se cuenta por tipo de remolque en cada ciudad y solo se coge un viaje de un tipo que tenga remolque libre allí.',
@@ -1626,23 +1627,51 @@
     }
     return d;
   }
-  // Una lectura la primera vez (los viajes que salen de casa); después, solo el mapa aprendido
+  // Coordenadas reales de las ciudades: el mapa de Inicio del juego las carga de un archivo público (por id de
+  // ciudad, el mismo id de «Todos los viajes»). Se guardan para siempre. Para saber el id de cada ciudad hace falta
+  // la lista de ciudades de cada país: se completa una sola vez (una lectura por país que falte)
+  async function coordenadasCiudades() {
+    const guardadas = store.get('coordsNombre', null);
+    if (guardadas && Object.keys(guardadas).length > 100) return guardadas;
+    const geo = await fetch('assets/extra/geojson/ignore/eu-cities.geojson?v=3', { credentials: 'same-origin' }).then((r) => r.json());
+    const porId = {};
+    (geo.features || []).forEach((f) => { const [lng, lat] = f.geometry?.coordinates || []; if (f.properties?.id && isFinite(lat)) porId[f.properties.id] = [lat, lng]; });
+    const portada = await cargarDoc('index.php?a=trips_all');
+    const paises = [...new Set([...portada.querySelectorAll('a[href*="a=trips_all&t="]')].map((a) => (a.getAttribute('href').match(/t=(\d+)/) || [])[1]).filter(Boolean))];
+    const porNombre = {};
+    for (const p of paises) {
+      const cs = await ciudadesDePais(p);
+      Object.entries(cs).forEach(([k, c]) => { if (porId[c.id]) porNombre[k] = porId[c.id]; });
+    }
+    if (Object.keys(porNombre).length > 50) store.set('coordsNombre', porNombre);
+    return porNombre;
+  }
+  // Distancia por carretera aproximada entre dos puntos: en línea recta × 1,25
+  const kmEntre = ([la1, lo1], [la2, lo2]) => {
+    const r = Math.PI / 180;
+    const a = Math.sin((la2 - la1) * r / 2) ** 2 + Math.cos(la1 * r) * Math.cos(la2 * r) * Math.sin((lo2 - lo1) * r / 2) ** 2;
+    return Math.round(6371 * 2 * Math.asin(Math.sqrt(a)) * 1.25);
+  };
+  // Una vez: los viajes que salen de casa y las coordenadas; después, nada que leer
   let casaLeida = null;
   async function distanciasACasa() {
     if (!casaLeida) {
       casaLeida = (async () => {
         const pais = await paisDeCiudad(CFG.ciudadSede);
         if (pais) await viajesDesde(CFG.ciudadSede, pais);
+        try { return await coordenadasCiudades(); } catch (e) { console.error('[LTH]', e); return {}; }
       })().catch((e) => { casaLeida = null; throw e; });
     }
-    await casaLeida;
+    const geo = await casaLeida;
     const d = kmDesdeCasaPorGrafo();
     const porPais = {};
     Object.entries(d).forEach(([k, km]) => { const p = paisConocido(k); if (p) porPais[p] = Math.min(porPais[p] ?? Infinity, km); });
-    return { d, porPais };
+    return { d, porPais, geo, casa: geo[normCiudad(CFG.ciudadSede)] };
   }
+  // Primero la geografía real (si se conocen las coordenadas); si no, el mapa aprendido; si no, el país
   const kmACasa = (D, nombre) => {
     const k = normCiudad(nombre);
+    if (D.casa && D.geo?.[k]) return kmEntre(D.casa, D.geo[k]);
     if (D.d[k] != null) return D.d[k];
     const p = paisConocido(nombre);
     return p && D.porPais[p] != null ? D.porPais[p] + 150 : null;
