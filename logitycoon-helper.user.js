@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      1.07
+// @version      1.08
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -604,6 +604,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '1.08': 'Almacén: otro caso de carga de más. Leer el garaje lleva unos segundos y, si mientras tanto un camión arrancaba a conducir, el garaje lo veía aún aparcado en su ciudad y contaba como libre. Ahora el Almacén se lee antes y después del garaje y lo que se ha puesto en marcha entre medias se resta (una lectura más por cálculo de huecos).',
     '1.07': 'Almacén: ya no coge cargas de más en ciudades por las que la flota está de paso. Con los tiempos −75 % una carga podía salir y terminar entre dos comprobaciones; al terminar desaparecía de la lista y su camión volvía a contar como libre en la ciudad de salida. Ahora lo gastado se cuenta por las cargas aceptadas en la última lectura y las que coge el script, y si esa lectura tiene más de 2 min se rehace antes de aceptar.',
     '1.06': 'Viajes: arreglado que se aceptaran viajes sin fin desde una ciudad sin hueco. Un segundo Espacio en 5 s aceptaba igualmente, así que pulsando seguido uno avisaba y el siguiente aceptaba. Ahora el Espacio nunca acepta un viaje sin camión y remolque libres en su salida; para forzarlo a propósito, Enter tras el aviso.',
     '1.05': 'Viajes: el panel de rutas se llama «Llevar camiones a una ciudad» (antes seguía titulado «Volver a <sede>»); con una ruta guardada, «Ruta a <destino>».',
@@ -2627,10 +2628,15 @@
       const sinCoger = !CFG.viajesDesdeAlmacen || pausadoCoger();
       if (sinCoger && !CFG.avisoHuerfanas) { cupos = {}; presupuesto = 0; return; }
       try {
-        // Sin coger viajes basta con lo guardado (para el aviso de cargas sin camión): menos lecturas
+        // Sin coger viajes basta con lo guardado (para el aviso de cargas sin camión): menos lecturas.
+        // Leer el garaje y los remolques lleva varios segundos: un camión que arranca a conducir mientras tanto
+        // sale «aparcado» en el garaje pero «conduciendo» en el Almacén, y contaría como libre. Por eso el Almacén
+        // se lee antes y después: lo que se ha puesto en marcha entre las dos lecturas se resta de su salida
+        const antes = sinCoger ? null : Object.fromEntries(leerCargas(await cargarDoc('index.php?a=warehouse')).map((c) => [c.n, c.estado]));
         const { camiones, personal } = await datosFlota(!sinCoger);
         const remolques = await remolquesFlota(!sinCoger);
         const ya = leerCargas(await cargarDoc('index.php?a=warehouse'));
+        const arrancadas = antes ? ya.filter((c) => c.estado === 'Conduciendo' && antes[c.n] && antes[c.n] !== 'Conduciendo') : [];
         pintarHuerfanas(ya, camiones);
         if (sinCoger) { cupos = {}; presupuesto = 0; return; }
         const conVehiculo = ya.filter((c) => OCUPAN.includes(c.estado));
@@ -2642,6 +2648,7 @@
         const llegados = contarPor(ya.filter((c) => LLEGADAS.includes(c.estado)), 'destino');
         const vienen = CFG.contarLlegando ? contarPor(ya.filter((c) => c.estado === 'Conduciendo'), 'destino') : {};
         const camAqui = contarPor(camiones.filter(aparcado), 'loc');
+        arrancadas.forEach((c) => { if (camAqui[c.origen] > 0) camAqui[c.origen]--; });
         // Camioneros: parados o durmiendo (vuelven en un minuto), más los de las cargas ya llegadas (quedan libres allí)
         const chofer = contarPor(personal.filter((e) => e.rol === 'Camionero' && ['Nada', 'Durmiendo'].includes(e.acc)), 'loc');
         const ciudades = new Set([...Object.keys(camAqui), ...Object.keys(vienen)]);
@@ -2656,6 +2663,7 @@
           const tipo = {};
           remolques.filter((r) => aparcado(r) && r.loc === x).forEach((r) => { tipo[r.tipo] = (tipo[r.tipo] || 0) + 1; });
           ya.filter(sal).forEach((c) => { if (c.tipo) tipo[c.tipo] = (tipo[c.tipo] || 0) - 1; });
+          arrancadas.filter((c) => c.origen === x && c.tipo).forEach((c) => { tipo[c.tipo] = (tipo[c.tipo] || 0) - 1; });
           if (CFG.contarLlegando) ya.filter((c) => c.estado === 'Conduciendo' && c.destino === x && c.tipo).forEach((c) => { tipo[c.tipo] = (tipo[c.tipo] || 0) + 1; });
           aceptadas.filter((c) => c.origen === x && c.tipo).forEach((c) => { tipo[c.tipo] = (tipo[c.tipo] || 0) - 1; });
           const max = Math.min(camionesX, chofX);
