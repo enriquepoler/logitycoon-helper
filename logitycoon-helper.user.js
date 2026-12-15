@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      1.05
+// @version      1.06
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -604,6 +604,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '1.06': 'Viajes: arreglado que se aceptaran viajes sin fin desde una ciudad sin hueco. Un segundo Espacio en 5 s aceptaba igualmente, así que pulsando seguido uno avisaba y el siguiente aceptaba. Ahora el Espacio nunca acepta un viaje sin camión y remolque libres en su salida; para forzarlo a propósito, Enter tras el aviso.',
     '1.05': 'Viajes: el panel de rutas se llama «Llevar camiones a una ciudad» (antes seguía titulado «Volver a <sede>»); con una ruta guardada, «Ruta a <destino>».',
     '1.04': 'Viajes: fuera «Calcular ruta a casa» (para toda la flota está «🏠 Vuelta a casa»; para unos pocos, «📍 Llevar camiones a una ciudad…», que ahora viene con tu sede puesta). Con la vuelta a casa activa, Viajes y el Almacén explican qué hace el Espacio en cada sitio.',
     '1.03': 'Vuelta a casa con saltos: si en una ciudad no hay viaje que acerque, o el camión ya está cerca de la sede (menos de 800 km), se busca una cadena de hasta 3 viajes que llegue a casa aunque el primero aleje un poco, y se coge su primer tramo. Así Zaragoza o Lyon no se quedan esperando a que salga un directo. La ruta de cada ciudad se recuerda 10 min.',
@@ -1446,20 +1447,26 @@
     const i = l.filas.findIndex((x) => x.radio.value === g.valor);
     if (e.code === 'Space' || e.key === 'Enter') {
       if (i < 0) return;
-      // ¿La ciudad de salida ya está completa? Primer Espacio avisa; otro en 5 s acepta igualmente
+      // ¿La salida tiene hueco para este viaje? Si no, el Espacio avisa y no acepta (solo Enter, tras el aviso)
       const f = l.filas[i].f;
       const recienAvisado = avisoAceptar && avisoAceptar.firma === g.firma && Date.now() - avisoAceptar.t < 5000;
       // Completo: ningún viaje de la lista tiene camión y remolque de su tipo libres en su salida
       const todoCompleto = balanceVivo && listas.every((ll) => ll.filas.every((y) => !y.f?.salida || cupoViaje(balanceVivo(), y.f) <= 0));
       // Ronda encadenada: si no queda cupo en ninguna ciudad, el segundo Espacio lleva al Almacén (Enter acepta igualmente)
       if (todoCompleto && recienAvisado && e.code === 'Space') { e.preventDefault(); location.href = 'index.php?a=warehouse'; return; }
-      if (balanceVivo && f?.salida && cupoViaje(balanceVivo(), f) <= 0 && !recienAvisado) {
+      // Sin hueco (camión y remolque de su tipo libres en la salida): el Espacio NUNCA acepta. Antes, un segundo
+      // Espacio en 5 s aceptaba igualmente, y pulsando seguido se aceptaban viajes sin fin (uno avisaba, otro
+      // aceptaba). Ahora solo Enter, después del aviso, acepta a propósito uno de más
+      const forzar = e.key === 'Enter' && recienAvisado;
+      if (balanceVivo && f?.salida && cupoViaje(balanceVivo(), f) <= 0 && !forzar) {
+        e.preventDefault();
+        if (recienAvisado && e.code === 'Space') return; // ya avisado: el Espacio repetido no hace nada
         avisoAceptar = { firma: g.firma, t: Date.now() };
         const caja = document.getElementById('lth-aviso-viaje') || Object.assign(nota(''), { id: 'lth-aviso-viaje' });
         caja.innerHTML = todoCompleto
           ? '<span class="lth-ok">Bloque completo ✓</span> · <b>Espacio</b>: ir al Almacén a cargar · <b>Enter</b>: aceptar este igualmente'
-          : `<span class="lth-mal">⚠ ${porQueSinCupo(balanceVivo(), f)}</span>` +
-            '<br><b>Espacio</b> otra vez (en 5 s) para aceptarlo igualmente';
+          : `<span class="lth-mal">⚠ ${porQueSinCupo(balanceVivo(), f)}: no lo acepto</span>` +
+            '<br><span class="lth-dim">Si de verdad lo quieres: <b>Enter</b> en 5 s para aceptarlo igualmente</span>';
         setTimeout(() => { if (Date.now() - avisoAceptar.t >= 5000) caja.innerHTML = ''; }, 5100);
         return e.preventDefault();
       }
