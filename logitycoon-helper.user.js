@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      1.09
+// @version      1.10
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -604,6 +604,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '1.10': 'Vender camiones y remolques: basta una V. Se envía la venta del juego directamente, como si pulsaras «Sí» en su confirmación, y se pasa al siguiente. Mantener o repetir la V no vende dos veces.',
     '1.09': 'La vuelta a casa pasa a la tecla C en el Almacén (la H ya pliega el panel: con las dos a la vez se plegaba el panel al activar el modo). Chuleta (?) al día: P, C y el nuevo comportamiento del Espacio en Viajes.',
     '1.08': 'Almacén: otro caso de carga de más. Leer el garaje lleva unos segundos y, si mientras tanto un camión arrancaba a conducir, el garaje lo veía aún aparcado en su ciudad y contaba como libre. Ahora el Almacén se lee antes y después del garaje y lo que se ha puesto en marcha entre medias se resta (una lectura más por cálculo de huecos).',
     '1.07': 'Almacén: ya no coge cargas de más en ciudades por las que la flota está de paso. Con los tiempos −75 % una carga podía salir y terminar entre dos comprobaciones; al terminar desaparecía de la lista y su camión volvía a contar como libre en la ciudad de salida. Ahora lo gastado se cuenta por las cargas aceptadas en la última lectura y las que coge el script, y si esa lectura tiene más de 2 min se rehace antes de aceptar.',
@@ -708,8 +709,8 @@
       ['Espacio', 'El siguiente paso que falte; si el combustible no llega, el primero solo avisa; sin más cargas, sigue la ronda (Almacén o Estación)']],
     fuelstation: [['C', 'Repostar el marcado con la corporación'], ['P', 'Repostar en estación pública'], ['T', 'Repostar del tanque propio'],
       ['Espacio', 'Repostar con la fuente por defecto; sin más camiones, ir a Viajes'], ['S', 'Saltar este camión'], ['N', 'Página siguiente']],
-    garage_truck: [['Espacio', 'Montar navegación → bloqueo → ir al siguiente al que le falte'], ['N', 'Siguiente camión con algo pendiente'], ['V V', 'Vender y pasar al siguiente']],
-    garage_trailer: [['N', 'Siguiente remolque'], ['V V', 'Vender y pasar al siguiente']],
+    garage_truck: [['Espacio', 'Montar navegación → bloqueo → ir al siguiente al que le falte'], ['N', 'Siguiente camión con algo pendiente'], ['V', 'Vender (sin confirmación) y pasar al siguiente']],
+    garage_trailer: [['N', 'Siguiente remolque'], ['V', 'Vender (sin confirmación) y pasar al siguiente']],
     truckstore: [['Espacio', 'Comprar otra cabina del modelo marcado']],
     trailerstore: [['Espacio', 'Comprar otro remolque del modelo marcado']],
     employees_upgrade: [['Espacio', 'Subir la licencia hasta el objetivo y pasar al siguiente camionero'], ['N', 'Siguiente camionero']],
@@ -4070,8 +4071,8 @@
 
   // ===== 7.2 Ficha de camión / remolque: montar accesorios y vender, de uno en uno =====
   // Camión: Espacio = montar navegación → montar bloqueo → ir al siguiente camión al que le falte algo.
-  //         N = siguiente camión (al que le falte algo) · V dos veces = vender a concesionario y pasar al siguiente.
-  // Remolque: N = siguiente remolque · V dos veces = vender y pasar al siguiente.
+  //         N = siguiente camión (al que le falte algo) · V = vender a concesionario (sin la confirmación) y pasar al siguiente.
+  // Remolque: N = siguiente remolque · V = vender y pasar al siguiente.
   async function idsGaraje(tipo) {
     const clave = 'ids.' + tipo;
     const c = store.get(clave, null);
@@ -4161,7 +4162,7 @@
           (neum ? `<br>Neumáticos: ${neum}${temporada ? ` (estación: ${temporada})` : ''}${avisoNeum ? ' <b style="color:#f87171">⚠ cambiar</b>' : ''}` : '') +
           '<br><b>Espacio</b>: montar lo que falte y luego ir al siguiente · <b>N</b> siguiente'
         : '<b>N</b> siguiente remolque') +
-      '<br><b>V</b> dos veces: vender a concesionario y pasar al siguiente');
+      '<br><b>V</b>: vender a concesionario (sin confirmación) y pasar al siguiente');
     const estado = nota('');
 
     // Tras vender, la página se recarga en otro sitio: si hay un «siguiente» pendiente, se abre
@@ -4176,7 +4177,7 @@
         else estado.textContent = 'No hay más remolques';
       }
     }
-    let ultimaV = 0;
+    let vendiendo = false;
     document.addEventListener('keydown', async (e) => {
       if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
       const k = e.key.toLowerCase();
@@ -4203,13 +4204,25 @@
         e.preventDefault();
         irSiguiente();
       } else if (k === 'v') {
+        // Una V vende: se envía el formulario de venta del juego directamente, sin su ventanita de «¿Seguro? Sí / No»
+        // (es lo mismo que pulsar «Sí»). Pulsaciones repetidas o mantenidas no venden dos veces
         e.preventDefault();
-        if (Date.now() - ultimaV > 1500) { ultimaV = Date.now(); estado.innerHTML = '<b style="color:#f87171">Pulsa V otra vez para vender</b>'; return; }
+        if (e.repeat || vendiendo) return;
+        const form = document.getElementById(`sell${tipo}`) || document.querySelector(`[name="submit-sell${tipo}"]`)?.closest('form');
+        if (!form) { estado.innerHTML = '<b style="color:#f87171">No encuentro el botón de vender</b>'; return; }
+        vendiendo = true;
+        estado.innerHTML = '<b style="color:#f87171">Vendiendo…</b>';
         const ids = await idsGaraje(tipo);
         store.set('tras.venta', { t: Date.now(), tipo, siguiente: siguienteEnLista(ids, actual) });
         store.set('ids.' + tipo, { t: Date.now(), ids: ids.filter((x) => x !== actual) });
         store.set('flota.cache', null);
-        document.querySelector(`[name="submit-sell${tipo}"]`)?.click();
+        if (W.jQuery) W.jQuery(form).trigger('submit');
+        else {
+          // Sin jQuery a mano: el botón abre la confirmación y se pulsa su «Sí»
+          document.querySelector(`[name="submit-sell${tipo}"]`)?.click();
+          setTimeout(() => [...document.querySelectorAll('.popover .btn, .popover a')].find((x) => /^s[ií]$/i.test(x.textContent.trim()))?.click(), 300);
+        }
+        setTimeout(() => { vendiendo = false; }, 5000);
       } else return;
     });
   }
