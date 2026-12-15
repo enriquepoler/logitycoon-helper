@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      1.03
+// @version      1.04
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -604,6 +604,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '1.04': 'Viajes: fuera «Calcular ruta a casa» (para toda la flota está «🏠 Vuelta a casa»; para unos pocos, «📍 Llevar camiones a una ciudad…», que ahora viene con tu sede puesta). Con la vuelta a casa activa, Viajes y el Almacén explican qué hace el Espacio en cada sitio.',
     '1.03': 'Vuelta a casa con saltos: si en una ciudad no hay viaje que acerque, o el camión ya está cerca de la sede (menos de 800 km), se busca una cadena de hasta 3 viajes que llegue a casa aunque el primero aleje un poco, y se coge su primer tramo. Así Zaragoza o Lyon no se quedan esperando a que salga un directo. La ruta de cada ciudad se recuerda 10 min.',
     '1.02': 'Vuelta a casa con geografía real: las distancias a la sede salen de las coordenadas de las ciudades (el mismo archivo que usa el mapa de Inicio), así cada camión, aunque no haya viaje a casa, va cogiendo el que más lo acerca de verdad hacia tu país. La primera vez se completa la lista de ciudades de cada país (unas lecturas, una sola vez).',
     '1.01': 'Vuelta a casa de toda la flota (H en el Almacén, o botón en Viajes): cada camión que queda libre coge el viaje que más lo acerca a la sede (directo si lo hay; si no, el que más acerca y, entre parecidos, el que más paga), así vuelven todos cobrando. Los que ya están en la sede se quedan. El panel cuenta cuántos han llegado. Las distancias a la sede se aprenden de los viajes que salen de ella y se guardan.',
@@ -1877,9 +1878,9 @@
       panelVolverCasa(todas);
       marcarTramoCasa(todas);
     };
-    boton2(plan && !plan.destino ? 'Recalcular ruta a casa' : 'Calcular ruta a casa', '#0ea5e9', (b) => calcular(b, CFG.ciudadSede));
+    // (Para traer TODA la flota a la sede está «🏠 Vuelta a casa»; para unos pocos, este formulario con la sede)
     // Formulario: ciudad, cuántos camiones, tipo de remolque (con cuántos libres y dónde) y salida
-    boton2('📍 Ruta a otra ciudad…', '#0ea5e9', async (b) => {
+    boton2('📍 Llevar camiones a una ciudad…', '#0ea5e9', async (b) => {
       b.textContent = '📍 Leyendo remolques…';
       const rems = await remolquesFlota();
       const porTipo = {};
@@ -1892,7 +1893,7 @@
       const form = document.createElement('div');
       form.style.cssText = 'margin-top:6px;display:grid;gap:4px';
       const inp = 'background:#1f2937;color:#fff;border:1px solid #4b5563;border-radius:4px;padding:3px';
-      form.innerHTML = `<label>Ciudad destino <input id="lth-r-dest" style="${inp};width:100%" value="${plan?.destino || ''}" placeholder="p. ej. Cork"></label>` +
+      form.innerHTML = `<label>Ciudad destino <input id="lth-r-dest" style="${inp};width:100%" value="${plan?.destino || CFG.ciudadSede || ''}" placeholder="p. ej. ${CFG.ciudadSede || 'Cork'}"></label>` +
         `<label>Camiones <input id="lth-r-n" type="number" min="0" style="${inp};width:60px" value="${plan?.camiones || 1}"></label>` +
         `<label>Remolque <select id="lth-r-tipo" style="${inp};width:100%">${tipos.map(opcionTipo).join('')}</select></label>` +
         '<label>Salida <select id="lth-r-desde" style="' + inp + ';width:100%"></select></label>' +
@@ -2136,9 +2137,14 @@
       const cajaCasaV = nota('');
       const pintarCasaV = () => {
         cajaCasaV.innerHTML = modoCasa()
-          ? `🏠 <b>Vuelta a casa activa</b>: en cada ciudad se marca el viaje que más acerca a ${CFG.ciudadSede}` +
-            ' <button style="margin-left:4px;background:#6b7280;color:#fff;border:0;border-radius:4px;padding:1px 6px;cursor:pointer">Quitar</button>'
-          : `<button style="background:#0ea5e9;color:#fff;border:0;border-radius:4px;padding:2px 8px;cursor:pointer">🏠 Vuelta a casa: todos a ${CFG.ciudadSede}</button>`;
+          ? `🏠 <b>Vuelta a casa activa</b> → ${CFG.ciudadSede}` +
+            ' <button style="margin-left:4px;background:#6b7280;color:#fff;border:0;border-radius:4px;padding:1px 6px;cursor:pointer">Quitar</button>' +
+            `<br><b>1.</b> Aquí: <b>Espacio</b> acepta el viaje marcado (el que más acerca a ${CFG.ciudadSede}); al llenarse una ciudad, salta a la siguiente` +
+            '<br><b>2.</b> En el Almacén: <b>Espacio</b> como siempre (asignar, cargar, conducir, descargar, terminar). Cada camión que queda libre coge allí mismo su siguiente viaje hacia casa' +
+            `<br><span class="lth-dim">Los que llegan a ${CFG.ciudadSede} se quedan quietos para venderlos</span>` +
+            (store.get('planCasa', null) ? '<br><span class="lth-mal">Tienes una ruta guardada: se marca antes. «Olvidar la ruta» para que mande solo la vuelta a casa</span>' : '')
+          : `<button style="background:#0ea5e9;color:#fff;border:0;border-radius:4px;padding:2px 8px;cursor:pointer">🏠 Vuelta a casa: todos a ${CFG.ciudadSede}</button>` +
+            `<br><span class="lth-dim">Para unos pocos: «📍 Llevar camiones a una ciudad…» con ${CFG.ciudadSede}</span>`;
         cajaCasaV.querySelector('button').onclick = () => {
           store.set('modoCasa', !modoCasa());
           store.set('viajeElegido', null);
@@ -2666,7 +2672,8 @@
       if (!modoCasa()) { cajaCasa.innerHTML = ''; return; }
       const enCasa = camiones.filter((x) => normCiudad(x.loc) === normCiudad(CFG.ciudadSede)).length;
       cajaCasa.innerHTML = `🏠 <b>Vuelta a casa</b>: en ${CFG.ciudadSede} <b>${enCasa}</b> de ${camiones.length} camiones` +
-        '<br><span class="lth-dim">Cada camión libre coge el viaje que más lo acerca (directo si lo hay) · H: quitar el modo</span>';
+        `<br><b>Espacio</b> como siempre: cuando un camión queda libre, el Espacio coge su siguiente viaje hacia ${CFG.ciudadSede} (directo, o el que más acerca, o el primer tramo de una ruta)` +
+        `<br><span class="lth-dim">Los que llegan a ${CFG.ciudadSede} se quedan quietos · H: quitar el modo</span>`;
     };
     const pintarHuerfanas = (ya, camiones) => {
       pintarCasa(camiones);
