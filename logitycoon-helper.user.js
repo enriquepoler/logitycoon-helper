@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      1.00
+// @version      1.01
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -604,6 +604,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '1.01': 'Vuelta a casa de toda la flota (H en el Almacén, o botón en Viajes): cada camión que queda libre coge el viaje que más lo acerca a la sede (directo si lo hay; si no, el que más acerca y, entre parecidos, el que más paga), así vuelven todos cobrando. Los que ya están en la sede se quedan. El panel cuenta cuántos han llegado. Las distancias a la sede se aprenden de los viajes que salen de ella y se guardan.',
     '1.00': 'Remolques de varios tipos, en Viajes y en el Almacén: el hueco de cada ciudad se cuenta por tipo de remolque. En Viajes, el marcado automático, los mejores bloques, el atenuado de filas y el aviso al aceptar miran que haya remolque libre del tipo del viaje (antes solo contaban camiones y podía marcarte un viaje de Refrigerado con solo un remolque Defecto libre). En el Almacén solo se coge un viaje de un tipo con remolque libre allí.',
     '0.99': 'Coger viajes desde el Almacén con remolques de varios tipos: el hueco se cuenta por tipo de remolque en cada ciudad y solo se coge un viaje de un tipo que tenga remolque libre allí.',
     '0.98': 'Neumáticos al descargar: en el modo lista, al llegar cada camión se miran sus neumáticos (solo si no se miraron hace poco) y, si van bajos o no son de la temporada, se cambian ahí mismo comprando si hace falta. Al montar un juego se venden los gastados de la reserva (por debajo del 20 %). En el Almacén, aviso de cargas aceptadas sin camión (ni libre en su ciudad ni de camino) con un botón que calcula en Viajes la ruta para llevar los que faltan. Todo se activa o quita en Ajustes (nueva sección Neumáticos).',
@@ -951,6 +952,7 @@
   // Remolques por ciudad y tipo, con la misma regla que los camiones: aparcados allí, menos los de cargas que salen
   // de allí y las aceptadas de ese tipo, más los que llegan con carga. Se lee al abrir Viajes (caché de 1 min)
   let remolquesVivo = null; // () => { ciudad: { tipo: n } }
+  let distCasaVivo = null;  // distancias a la sede (modo vuelta a casa)
   const remCupo = (x, tipo) => (remolquesVivo ? (remolquesVivo()[x]?.[tipo] || 0) : Infinity);
   // Hueco para un viaje concreto: camión (con camionero) libre en su salida Y remolque libre de su tipo
   const cupoViaje = (b, f) => (f?.tipo ? Math.min(cupoCiudad(b, f.salida), remCupo(f.salida, f.tipo)) : 0);
@@ -1548,6 +1550,7 @@
     const nuevo = Object.fromEntries(Object.entries(cache).filter(([, v]) => Date.now() - v.t < 30 * 60 * 1000));
     nuevo[clave] = { t: Date.now(), viajes };
     store.set('viajesCiudad', nuevo);
+    aprenderKm(viajes.map((v) => ({ salida: nombre, destino: v.destino, km: v.km })));
     return viajes;
   }
   // Búsqueda: primero las ciudades que, según los viajes que salen de casa, están más cerca de casa
@@ -1585,6 +1588,77 @@
       });
     }
     return { error: `No he encontrado ruta a ${casa} en ${lecturas} ciudades (prueba más tarde: los viajes se renuevan cada ~90 min)` };
+  }
+  // ===== Vuelta a casa de toda la flota (modo, tecla H en el Almacén) =====
+  // Cada camión que queda libre coge el viaje que más lo acerca a la sede (directo si lo hay), cobrando por el
+  // camino. Distancia a casa = km de los viajes que salen de casa hacia esa ciudad; se van acumulando para siempre
+  // (las distancias no cambian). Ciudad sin dato: la del país más cercano a casa que se conozca, +150 km.
+  const modoCasa = () => store.get('modoCasa', false);
+  const paisConocido = (nombre) => {
+    const k = normCiudad(nombre);
+    for (const [p, cs] of Object.entries(store.get('ciudades', {}))) if (cs[k]) return p;
+    return null;
+  };
+  // Mapa de carreteras aprendido: cada viaje visto (aquí o en «Todos los viajes») deja los km entre dos ciudades.
+  // No cuesta lecturas: se apunta lo que ya se lee. Se guarda para siempre (las distancias no cambian)
+  function aprenderKm(viajes) {
+    const g = store.get('grafoKm', {});
+    let nuevos = 0;
+    viajes.forEach((v) => {
+      const a = normCiudad(v.salida), b = normCiudad(v.destino);
+      if (!a || !b || a === b || !(v.km > 0)) return;
+      [[a, b], [b, a]].forEach(([x, y]) => { g[x] = g[x] || {}; if (!(g[x][y] <= v.km)) { g[x][y] = v.km; nuevos++; } });
+    });
+    if (nuevos) store.set('grafoKm', g);
+  }
+  // Distancia a casa por carretera: el camino más corto en el mapa aprendido (Dijkstra)
+  function kmDesdeCasaPorGrafo() {
+    const g = store.get('grafoKm', {});
+    const casa = normCiudad(CFG.ciudadSede);
+    const d = { [casa]: 0 };
+    const hechos = new Set();
+    for (;;) {
+      let u = null;
+      for (const k in d) if (!hechos.has(k) && (u === null || d[k] < d[u])) u = k;
+      if (u === null) break;
+      hechos.add(u);
+      Object.entries(g[u] || {}).forEach(([w, km]) => { if (d[u] + km < (d[w] ?? Infinity)) d[w] = d[u] + km; });
+    }
+    return d;
+  }
+  // Una lectura la primera vez (los viajes que salen de casa); después, solo el mapa aprendido
+  let casaLeida = null;
+  async function distanciasACasa() {
+    if (!casaLeida) {
+      casaLeida = (async () => {
+        const pais = await paisDeCiudad(CFG.ciudadSede);
+        if (pais) await viajesDesde(CFG.ciudadSede, pais);
+      })().catch((e) => { casaLeida = null; throw e; });
+    }
+    await casaLeida;
+    const d = kmDesdeCasaPorGrafo();
+    const porPais = {};
+    Object.entries(d).forEach(([k, km]) => { const p = paisConocido(k); if (p) porPais[p] = Math.min(porPais[p] ?? Infinity, km); });
+    return { d, porPais };
+  }
+  const kmACasa = (D, nombre) => {
+    const k = normCiudad(nombre);
+    if (D.d[k] != null) return D.d[k];
+    const p = paisConocido(nombre);
+    return p && D.porPais[p] != null ? D.porPais[p] + 150 : null;
+  };
+  // De los viajes que salen de una ciudad: directo a casa (el que más paga); si no, el que más acerca y, entre los
+  // que acercan parecido (±150 km), el que más paga. Nunca uno que aleje o deje igual.
+  function viajeHaciaCasa(viajes, salida, D) {
+    const casa = normCiudad(CFG.ciudadSede);
+    const directo = viajes.filter((v) => normCiudad(v.destino) === casa).sort((a, b) => b.neto - a.neto)[0];
+    if (directo) return { v: directo, txt: `🏠 directo a ${CFG.ciudadSede}` };
+    const dX = kmACasa(D, salida);
+    const cands = viajes.map((v) => ({ v, dD: kmACasa(D, v.destino) })).filter((x) => x.dD != null && (dX == null || x.dD < dX - Math.min(100, dX * 0.1)));
+    if (!cands.length) return null;
+    const mejorD = Math.min(...cands.map((x) => x.dD));
+    const top = cands.filter((x) => x.dD <= mejorD + 150).sort((a, b) => b.v.neto - a.v.neto)[0];
+    return { v: top.v, txt: `🏠 acerca a ${CFG.ciudadSede}: ${dX == null ? '?' : fmt(dX)} → ${fmt(top.dD)} km` };
   }
   // Distancia desde una ciudad a las demás: los km de los viajes que salen de ella (la carretera es la misma).
   // Una lectura por ciudad (guardada 30 min).
@@ -1950,7 +2024,13 @@
     const ciudades = Object.keys(b).filter((x) => cupoCiudad(b, x) > 0).sort((x, y) => cupoCiudad(b, y) - cupoCiudad(b, x));
     for (const x of ciudades) {
       // Solo viajes con remolque libre de su tipo en esa ciudad
-      const mejor = todas.filter((y) => y.f.salida === x && cupoViaje(b, y.f) > 0).sort((p, q) => q.f.porMin - p.f.porMin)[0];
+      const posibles = todas.filter((y) => y.f.salida === x && cupoViaje(b, y.f) > 0);
+      let mejor;
+      if (modoCasa()) {
+        // Vuelta a casa: los de la sede se quedan; en las demás, el viaje que más acerca (cuando ya hay distancias)
+        if (normCiudad(x) === normCiudad(CFG.ciudadSede) || !distCasaVivo) continue;
+        mejor = viajeHaciaCasa(posibles.map((y) => ({ ...y.f, _y: y })), x, distCasaVivo)?.v._y;
+      } else mejor = posibles.sort((p, q) => q.f.porMin - p.f.porMin)[0];
       if (!mejor) continue;
       listas.forEach((l) => l.filas.forEach((y) => y.r.classList.remove('clicked')));
       mejor.radio.checked = true;
@@ -2000,6 +2080,24 @@
       pintar();
       // Remolques por tipo: hasta tenerlos, solo cuentan los camiones
       remolquesFlota().then((r) => { rems = r; pintar(); }).catch((e) => console.error('[LTH]', e));
+      // Los km de los viajes de esta página alimentan el mapa de distancias (vuelta a casa)
+      aprenderKm(listas.flatMap((l) => l.filas.map((x) => x.f)).filter((f) => f?.salida && f.destino && f.km));
+      // Vuelta a casa: aviso, botón y distancias a la sede
+      const cajaCasaV = nota('');
+      const pintarCasaV = () => {
+        cajaCasaV.innerHTML = modoCasa()
+          ? `🏠 <b>Vuelta a casa activa</b>: en cada ciudad se marca el viaje que más acerca a ${CFG.ciudadSede}` +
+            ' <button style="margin-left:4px;background:#6b7280;color:#fff;border:0;border-radius:4px;padding:1px 6px;cursor:pointer">Quitar</button>'
+          : `<button style="background:#0ea5e9;color:#fff;border:0;border-radius:4px;padding:2px 8px;cursor:pointer">🏠 Vuelta a casa: todos a ${CFG.ciudadSede}</button>`;
+        cajaCasaV.querySelector('button').onclick = () => {
+          store.set('modoCasa', !modoCasa());
+          store.set('viajeElegido', null);
+          pintarCasaV();
+          if (modoCasa()) distanciasACasa().then((D) => { distCasaVivo = D; pintar(); }).catch(() => {}); else pintar();
+        };
+      };
+      pintarCasaV();
+      if (modoCasa()) distanciasACasa().then((D) => { distCasaVivo = D; pintar(); }).catch((e) => console.error('[LTH]', e));
       if (W.jQuery) W.jQuery(W.document).on('ajaxComplete', (ev, xhr, ajustes) => {
         if (!/trip_accept/.test(ajustes?.url || '')) return;
         contarTramoAceptado(xhr?.responseText);
@@ -2301,6 +2399,7 @@
       });
     });
     store.set('viajesDisp', { t: Date.now(), lista });
+    aprenderKm(lista);
     return lista;
   }
   // Pausa de coger viajes desde el Almacén (P): se mira en cada paso, también justo antes de aceptar
@@ -2501,6 +2600,8 @@
           const n = Math.min(max - aceptadas.filter((c) => c.origen === x).length, Object.values(porTipo).reduce((a, b) => a + b, 0));
           if (n > 0) { cupos[x] = n; cuposTipo[x] = porTipo; }
         });
+        // En vuelta a casa, los camiones que ya están en la sede se quedan allí
+        if (modoCasa()) { const k = Object.keys(cupos).find((x) => normCiudad(x) === normCiudad(CFG.ciudadSede)); if (k) delete cupos[k]; }
         // El tope global manda sobre la suma de las ciudades
         if (presupuesto <= 0 || pausadoCoger()) cupos = {}; // la pausa puede llegar mientras se leía
         cuposLeidos = Date.now();
@@ -2510,7 +2611,15 @@
     // Cargas aceptadas que no tienen camión: en su ciudad no hay camiones libres (aparcados y sin carga que salga
     // de allí) ni van de camino suficientes. Botón para llevar los que faltan (ruta calculada en Viajes)
     const cajaHuerf = nota('');
+    const cajaCasa = nota('');
+    const pintarCasa = (camiones) => {
+      if (!modoCasa()) { cajaCasa.innerHTML = ''; return; }
+      const enCasa = camiones.filter((x) => normCiudad(x.loc) === normCiudad(CFG.ciudadSede)).length;
+      cajaCasa.innerHTML = `🏠 <b>Vuelta a casa</b>: en ${CFG.ciudadSede} <b>${enCasa}</b> de ${camiones.length} camiones` +
+        '<br><span class="lth-dim">Cada camión libre coge el viaje que más lo acerca (directo si lo hay) · H: quitar el modo</span>';
+    };
     const pintarHuerfanas = (ya, camiones) => {
+      pintarCasa(camiones);
       if (!CFG.avisoHuerfanas) { cajaHuerf.innerHTML = ''; return; }
       const aparcados = contarPor(camiones.filter((x) => x.loc && x.loc !== 'En camino'), 'loc');
       const salen = contarPor(ya.filter((c) => ['Cargando', 'Cargado'].includes(c.estado)), 'origen');
@@ -2641,6 +2750,24 @@
           const pendiente = (t) => tramoPendiente(plan, t);
           // Solo viajes de un tipo de remolque que tenga hueco en esta ciudad (nunca un tipo desconocido)
           const hayRemolque = (x) => x.tipo && (cuposTipo[ciudad]?.[x.tipo] || 0) > 0;
+          if (modoCasa()) {
+            distanciasACasa().then((D) => {
+              const h = viajeHaciaCasa(deAqui.filter(hayRemolque), ciudad, D);
+              if (pausadoCoger() || sig?.coger !== ciudad) return;
+              if (!h) {
+                delete cupos[ciudad];
+                cartel(`🏠 ${ciudad}: ahora no hay viaje que acerque a ${CFG.ciudadSede} (se renuevan cada ~90 min)`, COLOR_EXTRA.mal, 3000);
+                sig = elegir();
+                return;
+              }
+              const v = h.v;
+              sig = { coger: ciudad, viaje: v };
+              pintarLinea(info, COLOR_EXTRA.coger);
+              info.innerHTML = `<b>Espacio</b>: coger viaje <b>${v.salida} → ${v.destino}</b> · ${v.tipo} · ${fmt(v.km)} km · ${fmt(v.neto)} €<br>${h.txt}` +
+                `<br><span class="lth-dim">Hueco en ${ciudad}: ${cupos[ciudad]} · S: no coger más aquí</span>`;
+            }).catch(() => { delete cupos[ciudad]; sig = elegir(); });
+            return;
+          }
           const tramo = plan && deAqui.find((v) => hayRemolque(v) && (!plan.tipo || v.tipo === plan.tipo) && plan.tramos.some((t) => tramoClave(t) === tramoClave(v) && pendiente(t)));
           // Si no hay tramo: el mejor por minuto entre los tipos con hueco (primero el tuyo si empatan)
           const v = tramo || deAqui.filter(hayRemolque).sort((a, b) => b.porMin - a.porMin || (b.tipo === CFG.remolque) - (a.tipo === CFG.remolque))[0];
@@ -3063,6 +3190,25 @@
       if (!ocupado) sig = elegir();
     };
     pintarPausa();
+    // Vuelta a casa (H)
+    const bCasa = boton('', () => alternarCasa());
+    bCasa.classList.add('lth-sec');
+    const pintarBotonCasa = () => {
+      const on = modoCasa();
+      bCasa.textContent = on ? '🏠 Quitar vuelta a casa (H)' : `🏠 Vuelta a casa: todos a ${CFG.ciudadSede} (H)`;
+      bCasa.style.background = on ? '#0ea5e9' : '';
+      bCasa.style.color = on ? '#fff' : '';
+      bCasa.style.display = CFG.viajesDesdeAlmacen ? '' : 'none';
+    };
+    const alternarCasa = async () => {
+      store.set('modoCasa', !modoCasa());
+      pintarBotonCasa();
+      cartel(modoCasa() ? `🏠 Vuelta a casa: cada camión libre irá acercándose a ${CFG.ciudadSede}` : '🏠 Vuelta a casa quitada: vuelve el mejor viaje por minuto', COLOR_EXTRA.coger, 3000);
+      if (modoCasa()) distanciasACasa().catch(() => {});
+      await leerCupos();
+      if (!ocupado) sig = elegir();
+    };
+    pintarBotonCasa();
     document.addEventListener('keydown', (e) => {
       if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || /input|textarea|select/i.test(e.target.tagName)) return;
       const k = e.key.toLowerCase();
@@ -3074,6 +3220,7 @@
       else if (k === 's' && cansados.length) { cansados = []; sig = elegir(); }
       else if (k === 'z') buscarCansados();
       else if (k === 'p' && CFG.viajesDesdeAlmacen) alternarPausa();
+      else if (k === 'h' && CFG.viajesDesdeAlmacen) alternarCasa();
       else if (k === 's' && sig?.c && !sig.esperando) { saltadasAqui.add(sig.c.n); marcar(sig.c, 'saltada', ''); actual = sig.c.n; sig = elegir(); }
       else return;
       e.preventDefault();
