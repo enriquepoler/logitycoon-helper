@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      1.04
+// @version      1.05
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -604,6 +604,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '1.05': 'Viajes: el panel de rutas se llama «Llevar camiones a una ciudad» (antes seguía titulado «Volver a <sede>»); con una ruta guardada, «Ruta a <destino>».',
     '1.04': 'Viajes: fuera «Calcular ruta a casa» (para toda la flota está «🏠 Vuelta a casa»; para unos pocos, «📍 Llevar camiones a una ciudad…», que ahora viene con tu sede puesta). Con la vuelta a casa activa, Viajes y el Almacén explican qué hace el Espacio en cada sitio.',
     '1.03': 'Vuelta a casa con saltos: si en una ciudad no hay viaje que acerque, o el camión ya está cerca de la sede (menos de 800 km), se busca una cadena de hasta 3 viajes que llegue a casa aunque el primero aleje un poco, y se coge su primer tramo. Así Zaragoza o Lyon no se quedan esperando a que salga un directo. La ruta de cada ciudad se recuerda 10 min.',
     '1.02': 'Vuelta a casa con geografía real: las distancias a la sede salen de las coordenadas de las ciudades (el mismo archivo que usa el mapa de Inicio), así cada camión, aunque no haya viaje a casa, va cogiendo el que más lo acerca de verdad hacia tu país. La primera vez se completa la lista de ciudades de cada país (unas lecturas, una sola vez).',
@@ -1826,7 +1827,8 @@
         (p.faltan > 0 ? `<br><span class="lth-mal">Pediste ${p.pedidos}: en ${p.origenes.join(', ')} solo había ${p.camiones} con remolque libre. Faltan ${p.faltan}</span>` : '') +
         (fil ? '<br><span class="lth-ok">Tramo disponible aquí: marcado (Enter acepta)</span>' : '');
     };
-    caja.innerHTML = `${plan?.destino ? '📍' : '🏠'} <b>${plan?.destino ? `Ruta a ${plan.destino}` : `Volver a ${CFG.ciudadSede}`}</b>` +
+    // Título: con una ruta guardada, su destino; sin ruta, el panel es para llevar camiones a una ciudad
+    caja.innerHTML = (plan ? `📍 <b>Ruta a ${plan.destino || CFG.ciudadSede}</b>` : '📍 <b>Llevar camiones a una ciudad</b>') +
       (plan?.motivo ? ` <span class="lth-dim">(${plan.motivo})</span>` : '') + pintarPlan();
     const boton2 = (txt, color, fn) => {
       const b = document.createElement('button');
