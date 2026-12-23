@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LogiTycoon Helper
 // @namespace    kike.logitycoon
-// @version      1.10
+// @version      1.11
 // @description  Atajos de teclado, rentabilidad de viajes, rondas del almacén, repostaje, flota, personal y avisos para LogiTycoon
 // @match        https://www.logitycoon.com/eu1/index.php*
 // @homepageURL  https://github.com/enriquepoler/logitycoon-helper
@@ -604,6 +604,7 @@
 
   // ===== 1.7 Novedades: la primera vez que se carga una versión nueva se enseña qué ha cambiado =====
   const NOVEDADES = {
+    '1.11': 'Contratar de golpe: en Contratar (camioneros o mozos) se calcula un plan por ciudades, con los camiones sin su camionero o mozo y los que se jubilan en 3 días en cada sitio. Un solo Espacio los contrata todos, cada uno en su ciudad, y a los camioneros les sube la licencia objetivo en lote, sin ir ficha por ficha. Si el juego rechaza algo (dinero, nivel…), se para y lo dice. U contrata uno solo, como antes.',
     '1.10': 'Vender camiones y remolques: basta una V. Se envía la venta del juego directamente, como si pulsaras «Sí» en su confirmación, y se pasa al siguiente. Mantener o repetir la V no vende dos veces.',
     '1.09': 'La vuelta a casa pasa a la tecla C en el Almacén (la H ya pliega el panel: con las dos a la vez se plegaba el panel al activar el modo). Chuleta (?) al día: P, C y el nuevo comportamiento del Espacio en Viajes.',
     '1.08': 'Almacén: otro caso de carga de más. Leer el garaje lleva unos segundos y, si mientras tanto un camión arrancaba a conducir, el garaje lo veía aún aparcado en su ciudad y contaba como libre. Ahora el Almacén se lee antes y después del garaje y lo que se ha puesto en marcha entre medias se resta (una lectura más por cálculo de huecos).',
@@ -4643,6 +4644,45 @@
     else if (aviso) aviso.textContent = `Todos los camioneros tienen la licencia de ${CFG.licenciaObjetivo} ✓`;
   }
 
+  // Subir licencias en lote (sin ir ficha por ficha): cada llamada saca la siguiente licencia de ese camionero,
+  // como el botón de su página. Se para en el primero que el juego rechace (dinero, nivel…) y lo dice
+  async function subirLicenciasEnLote(aviso = () => {}) {
+    store.set('licencias.cola', null);
+    const objetivo = nivelLic(CFG.licenciaObjetivo);
+    const lista = [];
+    for (let p = 1; p <= 10; p++) {
+      const doc = await cargarDoc(`index.php?a=employees&ptruckers=${p}`);
+      const filas = [...doc.querySelectorAll('tr[onclick*="employees_select&e="]')].filter((r) => /Camionero \d/.test(r.textContent));
+      const nuevos = filas.map((r) => ({ id: (r.getAttribute('onclick').match(/e=(\d+)/) || [])[1], lic: (r.textContent.replace(/\s+/g, ' ').match(/\d+% (\S+)/) || [])[1] }))
+        .filter((x) => x.id && !lista.some((y) => y.id === x.id));
+      if (!nuevos.length) break;
+      lista.push(...nuevos);
+    }
+    const faltan = lista.filter((x) => nivelLic(x.lic) < objetivo);
+    let hechas = 0, camioneros = 0, fallo = null;
+    for (const x of faltan) {
+      let ok = true;
+      for (let paso = nivelLic(x.lic); paso < objetivo; paso++) {
+        aviso(`🎓 Licencias: camionero ${camioneros + 1}/${faltan.length} · ${hechas} sacadas…`);
+        const txt = await peticion('ajax/employees_upgrade.php', {
+          method: 'POST',
+          headers: { ...AJAX, 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+          body: new URLSearchParams({ employee: x.id }).toString(),
+        }, { accion: true });
+        apuntarRespuesta('employees_upgrade', txt);
+        let r = null; try { r = JSON.parse(txt); } catch (e) { /* no es JSON */ }
+        if (r?.error === 'ERROR_LICENSE_UPGRADED') { hechas++; continue; }
+        fallo = (r?.fullerror || textoRespuesta(txt) || 'el juego no la dio').replace(/<[^>]+>/g, '');
+        ok = false;
+        break;
+      }
+      if (ok) camioneros++;
+      else break;
+    }
+    store.set('licencias.cola', null);
+    return { hechas, camioneros, total: faltan.length, fallo };
+  }
+
   function mejorarLicencias() {
     const actual = new URLSearchParams(location.search).get('e');
     const filas = [...document.querySelectorAll('tr')].filter((r) => /Transporte /.test(r.textContent));
@@ -4812,6 +4852,61 @@
     const objetivo = obj && obj.tipo === tipo && Date.now() - obj.t < 60 * 60 * 1000 ? obj : null;
     let hechos = objetivo ? objetivo.hechos || 0 : 0;
     const info = nota('');
+    // Plan por ciudades: cuántos hacen falta en cada una (camiones sin su camionero o mozo + los que se jubilan en
+    // 3 días allí). Espacio los contrata TODOS del tirón, cada uno en su ciudad, y (camioneros) les sube las
+    // licencias después. U contrata uno solo en la ciudad elegida, como antes
+    let plan = null; // [[ciudad, n], …]
+    const cajaPlan = nota('');
+    const precioUno = () => num((filaDe(todosRadios().find((x) => x.checked) || todosRadios()[0] || document.body)?.textContent.match(/€ ?([\d.]+)/) || [])[1]);
+    const pintarPlan = () => {
+      if (!conf.ciudad) { cajaPlan.innerHTML = ''; return; }
+      if (!plan) { cajaPlan.innerHTML = '<span class="lth-dim">Plan por ciudades: calculando…</span>'; return; }
+      const total = plan.reduce((a, [, n]) => a + n, 0);
+      if (!total) { cajaPlan.innerHTML = `<span class="lth-ok">No falta ningún ${conf.rol === 'Camionero' ? 'camionero' : 'mozo'} en ninguna ciudad ✓</span>`; return; }
+      const pu = precioUno();
+      cajaPlan.innerHTML = `📋 <b>Plan</b>: ${plan.map(([c, n]) => `${c} <b>${n}</b>`).join(' · ')} · total <b>${total}</b>` +
+        (isFinite(pu) ? ` · ~${fmt(pu * total)} €` : '') +
+        `<br><b>Espacio</b>: contratarlos todos, cada uno en su ciudad${tipo === 1 ? ` y subirles la licencia ${CFG.licenciaObjetivo}` : ''}` +
+        '<br><span class="lth-dim">U: contratar solo uno en la ciudad elegida abajo</span>';
+    };
+    const opcionCiudad = (nombre) => [...(selector()?.options || [])].find((o) => normCiudad(o.text.replace(/\s*\(Sede\)/, '')) === normCiudad(nombre));
+    async function contratarPlan() {
+      const f = formulario();
+      if (!f || !todosRadios().some((x) => x.checked)) { cartel('Elige primero el tipo de empleado', COLOR_EXTRA.mal, 3000); return; }
+      const base = new URLSearchParams(new FormData(f));
+      let n = 0, fallo = null;
+      const total = plan.reduce((a, [, k]) => a + k, 0);
+      fuera: for (const [ciudad, k] of plan) {
+        const o = opcionCiudad(ciudad);
+        if (!o) { fallo = `no encuentro ${ciudad} en la lista de ciudades`; continue; }
+        for (let i = 0; i < k; i++) {
+          cartel(`👷 Contratando ${n + 1}/${total} · ${ciudad}…`, COLOR_EXTRA.coger, 0);
+          base.set(conf.ciudad, o.value);
+          const txt = await peticion('ajax/employees_hire.php', {
+            method: 'POST',
+            headers: { ...AJAX, 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+            body: base.toString(),
+          }, { accion: true });
+          apuntarRespuesta('employees_hire', txt);
+          // La respuesta es el HTML que el juego pinta en su aviso: mal solo si trae un aviso de error
+          const mal = /setItem\(\s*["'](Error|Warning)["']|alert-(danger|warning)|toastr\.(error|warning)/i.test(txt) && !/setItem\(\s*["']Success["']/.test(txt);
+          if (mal) { fallo = `${ciudad}: ${textoRespuesta(txt) || 'el juego no lo aceptó'}`; break fuera; }
+          n++;
+        }
+      }
+      store.set('flota.cache', null);
+      store.set('contratar.plan', null);
+      store.set('contratar.objetivo', null);
+      let lic = null;
+      if (tipo === 1 && n) {
+        cartel(`👷 ${n} contratado(s) · subiendo licencias…`, COLOR_EXTRA.coger, 0);
+        lic = await subirLicenciasEnLote((t) => cartel(t, COLOR_EXTRA.coger, 0));
+      }
+      const txtLic = lic ? ` · licencias: ${lic.hechas} sacadas (${lic.camioneros}/${lic.total} camioneros al objetivo)${lic.fallo ? ` · parado: ${lic.fallo}` : ''}` : '';
+      cartel(`${fallo ? '⚠' : '✓'} ${n} de ${total} contratados${txtLic}${fallo ? ` · ${fallo}` : ''}`, fallo || lic?.fallo ? COLOR_EXTRA.mal : COLOR_EXTRA.ok, 8000);
+      cajaPlan.innerHTML = `${fallo ? '⚠' : '✓'} Contratados <b>${n}</b> de ${total}${txtLic}${fallo ? `<br><span class="lth-mal">${fallo}</span>` : ''}`;
+      plan = [];
+    }
     const pintar = () => {
       const ciudad = elegirCiudad(); // primero la ciudad: al cambiarla, el juego vuelve a marcar el primer tipo
       const r = elegirTipo();
@@ -4824,7 +4919,7 @@
         (objetivo ? `<br>Objetivo: ${objetivo.n} · contratados ${hechos}` + (falta ? ` · faltan <b>${falta}</b>` : ' <span class="lth-ok">✓</span>') : `<br><span class="lth-dim">contratados ahora: ${hechos}</span>`) +
         (falta === 0
           ? (tipo === 1 ? `<br><b>Espacio</b>: subir la licencia ${CFG.licenciaObjetivo} a los nuevos` : '<br><span class="lth-ok">Listo ✓</span>')
-          : `<br><b>Espacio</b>: contratar uno · ${conf.ciudad ? 'tipo y ciudad se recuerdan' : 'el tipo se recuerda'} (cámbialo con el ratón)`);
+          : `<br><b>${conf.ciudad && plan?.some(([, n]) => n > 0) ? 'U' : 'Espacio'}</b>: contratar uno · ${conf.ciudad ? 'tipo y ciudad se recuerdan' : 'el tipo se recuerda'} (cámbialo con el ratón)`);
     };
     let enviando = false;
     if (W.jQuery) W.jQuery(W.document).on('ajaxComplete', () => {
@@ -4836,8 +4931,15 @@
       setTimeout(pintar, 300);
     });
     document.addEventListener('keydown', (e) => {
-      if (e.code !== 'Space' || e.repeat || e.ctrlKey || e.metaKey || e.altKey || /input|textarea|select/i.test(e.target.tagName)) return;
+      if ((e.code !== 'Space' && e.key.toLowerCase() !== 'u') || e.repeat || e.ctrlKey || e.metaKey || e.altKey || /input|textarea|select/i.test(e.target.tagName)) return;
       e.preventDefault();
+      // Espacio con plan: todos del tirón (U siempre contrata uno solo, como antes)
+      if (e.code === 'Space' && conf.ciudad && plan && plan.some(([, n]) => n > 0)) {
+        if (enviando) return;
+        enviando = true;
+        contratarPlan().finally(() => { enviando = false; });
+        return;
+      }
       if (objetivo && hechos >= objetivo.n) {
         store.set('contratar.objetivo', null);
         if (tipo === 1) { store.set('licencias.cola', null); irSiguienteCamionero(null, info); }
@@ -4850,17 +4952,32 @@
     });
     pintar();
     // Dónde falta gente de este puesto (camiones aparcados o llegando sin su camionero/mozo)
-    if (conf.ciudad) datosFlota().then((d) => {
-      const b = balancePorCiudad(d);
-      const faltas = Object.entries(b).map(([x, v]) => {
-        const tiene = conf.rol === 'Camionero' ? v.camioneros : v.mozos + v.llegan;
-        return [x, v.aqui + v.llegan - tiene];
-      }).filter(([, n]) => n > 0).sort((p, q) => q[1] - p[1]);
-      if (faltas.length) {
-        faltaEn = { ciudad: faltas[0][0], texto: `faltan en: ${faltas.map(([x, n]) => `${x} ${n}`).join(', ')}` };
+    if (conf.ciudad) {
+      pintarPlan();
+      datosFlota(true).then((d) => {
+        const b = balancePorCiudad(d);
+        const necesita = {};
+        Object.entries(b).forEach(([x, v]) => {
+          const tiene = conf.rol === 'Camionero' ? v.camioneros : v.mozos + v.llegan;
+          const n = v.aqui + v.llegan - tiene;
+          if (n > 0) necesita[x] = n;
+        });
+        // + los que se jubilan en los próximos 3 días, en la ciudad donde están
+        const dondeEsta = Object.fromEntries(d.personal.map((p) => [p.e, p.loc]));
+        const patron = conf.rol === 'Camionero' ? /^Camionero/ : /^Empleado/;
+        Object.entries(store.get('edades', {})).forEach(([e, x]) => {
+          if (patron.test(x.nombre || '') && diasParaJubilar(x) < 3 && dondeEsta[e] && dondeEsta[e] !== 'En camino') necesita[dondeEsta[e]] = (necesita[dondeEsta[e]] || 0) + 1;
+        });
+        // Un plan guardado (desde el aviso de jubilaciones) manda si es reciente
+        const guardado = store.get('contratar.plan', null);
+        plan = guardado && guardado.tipo === tipo && Date.now() - guardado.t < 60 * 60 * 1000 ? guardado.ciudades
+          : Object.entries(necesita).sort((p, q) => q[1] - p[1]);
+        const faltas = Object.entries(necesita).sort((p, q) => q[1] - p[1]);
+        if (faltas.length) faltaEn = { ciudad: faltas[0][0], texto: `faltan en: ${faltas.map(([x, n]) => `${x} ${n}`).join(', ')}` };
+        pintarPlan();
         pintar();
-      }
-    }).catch(() => {});
+      }).catch(() => { plan = []; pintarPlan(); });
+    }
     setTimeout(pintar, 600); // por si el juego redibuja la tabla tras elegir la ciudad
   }
   // Empleados: quién se jubila pronto por puesto, con botón para contratar sus reemplazos
@@ -4871,8 +4988,10 @@
     const moz = proximos.filter((x) => /^Empleado/.test(x.nombre)).length;
     nota(`👷 Se jubilan en los próximos 3 días: <b>${cam}</b> camionero(s) y <b>${moz}</b> mozo(s) de almacén` +
       '<br><span class="lth-dim">Contrátalos antes: así no te quedas corto cuando se vayan todos a la vez</span>');
-    if (cam) boton(`Contratar ${cam} camionero(s)`, () => { store.set('contratar.objetivo', { tipo: 1, n: cam, hechos: 0, t: Date.now() }); location.href = 'index.php?a=employees_hire&type=1'; });
-    if (moz) boton(`Contratar ${moz} mozo(s) de almacén`, () => { store.set('contratar.objetivo', { tipo: 2, n: moz, hechos: 0, t: Date.now() }); location.href = 'index.php?a=employees_hire&type=2'; });
+    // La página de contratar calcula el plan por ciudades (faltas + jubilaciones de cada sitio) y Espacio los
+    // contrata todos de golpe
+    if (cam) boton(`Contratar ${cam} camionero(s) (cada uno en su ciudad)`, () => { store.set('contratar.plan', null); location.href = 'index.php?a=employees_hire&type=1'; });
+    if (moz) boton(`Contratar ${moz} mozo(s) de almacén (cada uno en su ciudad)`, () => { store.set('contratar.plan', null); location.href = 'index.php?a=employees_hire&type=2'; });
   }
 
   // ##################### 9. EMPRESA: contratos, edificios, inicio #####################
